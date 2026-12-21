@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 2 Nov 2026 11:07:24 +0100
+Subject: [PATCH] net: pktgen: reject device names with a '/'
+
+"add_device" takes a name like eth0@1. Only the part in front of the
+'@' has to name a network device. The rest is free text and all of it
+becomes the name of a file in /proc/net/pktgen, where procfs takes a
+'/' as a directory separator. So "add_device lo@a/b" makes procfs look
+for a directory "lo@a" that doesn't exist and warn about it. Any user
+can do that in a network namespace of its own:
+
+  name 'lo@a/b'
+  WARNING: fs/proc/generic.c:174 at __xlate_proc_name+0xb1/0xf0, CPU#3: bash/241
+  Call Trace:
+   __proc_create+0xd0/0x9b0
+   proc_create_reg+0x45/0xf0
+   proc_create_data+0x77/0xf0
+   pktgen_thread_write+0xd8d/0x1750
+
+With panic_on_warn that takes the machine down. And if "lo@a" exists
+because somebody added a device of that name, procfs used to register
+the new entry below that regular file, and removing "lo@a" freed both.
+
+Reject names with a '/'.
+
+Reported-by: Chris Mason <mason@kernel.org>
+Fixes: e6fce5b916cd ("pktgen: multiqueue etc.")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261104-work-procfs-bugfixes-v2-30-021c84d852e0@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit d84bc7d8aeb02e5d839f2a5c83256c4f60328124)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/core/pktgen.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/net/core/pktgen.c b/net/core/pktgen.c
+index ee64f30123210..407e7882ee678 100644
+--- a/net/core/pktgen.c
++++ b/net/core/pktgen.c
+@@ -3830,6 +3830,10 @@ static int pktgen_add_device(struct pktgen_thread *t, const char *ifname)
+ 	int err;
+ 	int node = cpu_to_node(t->cpu);
+ 
++	/* The name becomes the name of a file in /proc/net/pktgen. */
++	if (strchr(ifname, '/'))
++		return -EINVAL;
++
+ 	/* We don't allow a device to be on several threads */
+ 
+ 	pkt_dev = __pktgen_NN_threads(t->net, ifname, FIND);
+-- 
+2.47.3
+
