@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sat, 31 Oct 2026 12:04:38 +0100
+Subject: [PATCH] proc: don't pin a symlink's entry while readlink() copies it
+ out
+
+proc_get_link() pins the entry with use_pde() and the delayed call
+unpins it. vfs_readlink() copies the link to userspace in between. So a
+page fault in that copy holds up remove_proc_entry() just like the
+copies of reads and writes do, and the callers hold locks while they
+wait. /proc/asound/<id> is removed with snd_card_mutex and info_mutex
+held when a card changes its id.
+
+The pin doesn't keep anything alive. proc_symlink() copies the target
+and pde_free() frees it with the entry, and the inode holds a reference
+to the entry. What the pin does is keep a removed symlink from being
+followed. So check ->in_use instead and drop the delayed call. That
+also takes an atomic pair off every traversal of /proc/net and
+/proc/mounts.
+
+Note that this relies on the inode holding its reference to the entry
+until a grace period has passed, which it does since commit
+47458802f660 ("procfs: move dropping pde and pid from ->evict_inode()
+to ->free_inode()"). Before that ->evict_inode() dropped it right away
+and the pin was what kept ->data around for a walker in RCU mode that
+got it from ->get_link(). So this is for 6.8 and later.
+
+Fixes: 7e0e953bb0cf ("procfs: fix race between symlink removals and traversals")
+Reviewed-by: Jan Kara <jack@suse.cz>
+Cc: stable@vger.kernel.org # 6.8+
+Link: https://patch.msgid.link/20261104-work-procfs-bugfixes-v2-50-021c84d852e0@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 96957d7d6e17289643d5162ea63b2f6208aaa4d3)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/proc/inode.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/fs/proc/inode.c b/fs/proc/inode.c
+index b7634f975d98b..94146383a0053 100644
+--- a/fs/proc/inode.c
++++ b/fs/proc/inode.c
+@@ -605,19 +605,19 @@ static const struct file_operations proc_iter_file_ops_compat = {
+ };
+ #endif
+ 
+-static void proc_put_link(void *p)
+-{
+-	unuse_pde(p);
+-}
+-
+ static const char *proc_get_link(struct dentry *dentry,
+ 				 struct inode *inode,
+ 				 struct delayed_call *done)
+ {
+ 	struct proc_dir_entry *pde = PDE(inode);
+-	if (!use_pde(pde))
++
++	/*
++	 * No pin. The link lives with the entry, which the inode holds, and a
++	 * reader could fault while vfs_readlink() copies it out. Just don't
++	 * follow a removed one.
++	 */
++	if (unlikely(atomic_read(&pde->in_use) < 0))
+ 		return ERR_PTR(-EINVAL);
+-	set_delayed_call(done, proc_put_link, pde);
+ 	return pde->data;
+ }
+ 
+-- 
+2.47.3
+

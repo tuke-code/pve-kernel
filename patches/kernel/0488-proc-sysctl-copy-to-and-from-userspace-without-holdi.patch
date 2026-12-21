@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sun, 1 Nov 2026 11:31:01 +0100
+Subject: [PATCH] proc: sysctl: copy to and from userspace without holding the
+ table
+
+proc_sys_call_handler() grabs the table, copies in what is written,
+calls the handler and copies what it produced out to userspace before
+it lets go of the table again. Unregistering a table waits until nobody
+uses it anymore. So a reader or writer whose copy faults for as long as
+it wants, with userfaultfd or a stalled FUSE mapping, keeps
+unregister_sysctl_table() waiting, and its callers like to hold locks
+while they do that. addrconf unregisters the ipv6 sysctls of a device
+with RTNL held, so a stalled read of /proc/sys/net/ipv6/conf/<dev>/mtu
+holds up every RTNL user until the reader gives up.
+
+Copy in before grabbing the table and copy out after letting go of it,
+like procfs and kernfs do for their files. The buffer is ours, nothing
+needs the table for the copies.
+
+That moves the allocation and the copy in before the permission check.
+A write that can't be copied in, or a request that is too large, now
+fails with -EFAULT or -ENOMEM where it used to fail with -EPERM.
+
+Fixes: 330d57fb98a9 ("[PATCH] Fix sysctl unregistration oops (CVE-2005-2709)")
+Reviewed-by: Jan Kara <jack@suse.cz>
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261104-work-procfs-bugfixes-v2-46-021c84d852e0@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 9a9f092519ef751b8173ea3d2be4e7392f9ece81)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/proc/proc_sysctl.c | 54 ++++++++++++++++++++++++-------------------
+ 1 file changed, 30 insertions(+), 24 deletions(-)
+
+diff --git a/fs/proc/proc_sysctl.c b/fs/proc/proc_sysctl.c
+index 69ec307fa98ee..2a8166d263f39 100644
+--- a/fs/proc/proc_sysctl.c
++++ b/fs/proc/proc_sysctl.c
+@@ -554,38 +554,26 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
+ 		int write)
+ {
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+-	struct ctl_table_header *head = grab_header(inode);
+ 	const struct ctl_table *table = PROC_I(inode)->sysctl_entry;
++	struct ctl_table_header *head;
+ 	size_t count = iov_iter_count(iter);
+ 	/* ->write_iter() must never report more than the iterator held */
+ 	size_t orig_count = count;
+ 	char *kbuf;
+ 	ssize_t error;
+ 
+-	if (IS_ERR(head))
+-		return PTR_ERR(head);
+-
+-	/*
+-	 * At this point we know that the sysctl was not unregistered
+-	 * and won't be until we finish.
+-	 */
+-	error = -EPERM;
+-	if (sysctl_perm(head, table, write ? MAY_WRITE : MAY_READ))
+-		goto out;
+-
+-	/* if that can happen at all, it should be -EINVAL, not -EISDIR */
+-	error = -EINVAL;
+-	if (!table->proc_handler)
+-		goto out;
+-
+ 	/* don't even try if the size is too large */
+-	error = -ENOMEM;
+ 	if (count >= KMALLOC_MAX_SIZE)
+-		goto out;
++		return -ENOMEM;
+ 	kbuf = kvzalloc(count + 1, GFP_KERNEL);
+ 	if (!kbuf)
+-		goto out;
++		return -ENOMEM;
+ 
++	/*
++	 * Copy in before grabbing the table and copy out after letting go of
++	 * it. Unregistering the table waits for us and a copy that faults can
++	 * take as long as userspace wants.
++	 */
+ 	if (write) {
+ 		error = -EFAULT;
+ 		if (!copy_from_iter_full(kbuf, count, iter))
+@@ -593,13 +581,34 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
+ 		kbuf[count] = '\0';
+ 	}
+ 
++	head = grab_header(inode);
++	if (IS_ERR(head)) {
++		error = PTR_ERR(head);
++		goto out_free_buf;
++	}
++
++	/*
++	 * At this point we know that the sysctl was not unregistered
++	 * and won't be until we finish.
++	 */
++	error = -EPERM;
++	if (sysctl_perm(head, table, write ? MAY_WRITE : MAY_READ))
++		goto out;
++
++	/* if that can happen at all, it should be -EINVAL, not -EISDIR */
++	error = -EINVAL;
++	if (!table->proc_handler)
++		goto out;
++
+ 	error = BPF_CGROUP_RUN_PROG_SYSCTL(head, table, write, &kbuf, &count,
+ 					   &iocb->ki_pos);
+ 	if (error)
+-		goto out_free_buf;
++		goto out;
+ 
+ 	/* careful: calling conventions are nasty here */
+ 	error = table->proc_handler(table, write, kbuf, &count, &iocb->ki_pos);
++out:
++	sysctl_head_finish(head);
+ 	if (error)
+ 		goto out_free_buf;
+ 
+@@ -613,9 +622,6 @@ static ssize_t proc_sys_call_handler(struct kiocb *iocb, struct iov_iter *iter,
+ 	error = write ? min(count, orig_count) : count;
+ out_free_buf:
+ 	kvfree(kbuf);
+-out:
+-	sysctl_head_finish(head);
+-
+ 	return error;
+ }
+ 
+-- 
+2.47.3
+

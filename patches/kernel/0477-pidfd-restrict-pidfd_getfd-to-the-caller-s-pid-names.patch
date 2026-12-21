@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jiwoo Kim <arpe1618@gmail.com>
+Date: Wed, 18 Nov 2026 00:23:32 +0900
+Subject: [PATCH] pidfd: restrict pidfd_getfd() to the caller's pid namespace
+
+pidfds can cross pid namespace boundaries: a task can obtain one for a
+process outside of its own pid namespace hierarchy through SO_PASSPIDFD
+or SO_PEERPIDFD, via SCM_RIGHTS, or through file descriptor
+inheritance.
+
+Commit ee8323fdc827 ("pidfd: restrict task access ioctls to the caller's
+pid namespace") made the pidfs namespace ioctls fail with -EREMOTE
+unless the target is visible in the caller's active pid namespace, as
+PIDFD_GET_INFO already does, following the rule that operations which
+grant access to additional resources of the target require this [1].
+
+pidfd_getfd() grants access to the target's open files, but it only
+performs the ptrace access check, which does not take the pid namespace
+relationship between the caller and the target into account. With the
+caller in a child pid namespace and in the same user namespace as the
+target, PIDFD_GET_INFO and PIDFD_GET_UTS_NAMESPACE fail with -EREMOTE
+for such a pidfd, while pidfd_getfd() on the same pidfd returns a
+duplicate of the target's file descriptor.
+
+Apply the same rule to pidfd_getfd() and fail with -EREMOTE unless the
+target is visible in the caller's active pid namespace. Callers in
+ancestor pid namespaces are unaffected.
+
+This was found with an AI coding assistant, which also drafted this
+patch and its changelog. The problem was reproduced in a QEMU guest,
+and the fix was tested there.
+
+Link: https://lore.kernel.org/all/20260925-gewischt-auftrag-tierzucht-c153cb3f9f74@brauner/ [1]
+Fixes: 8649c322f75c ("pid: Implement pidfd_getfd syscall")
+Cc: stable@vger.kernel.org
+Signed-off-by: Jiwoo Kim <arpe1618@gmail.com>
+Link: https://patch.msgid.link/20261117152332.1221-1-arpe1618@gmail.com
+Reviewed-by: Bradley Morgan <bradley.morgan@linux.dev>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 0a5864ad213c9fb2cf627a2dcd6f448a1fb7e065)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/pid.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/pid.c b/kernel/pid.c
+index 5266bf3ae5be3..ce976689cbed8 100644
+--- a/kernel/pid.c
++++ b/kernel/pid.c
+@@ -884,6 +884,13 @@ static int pidfd_getfd(struct pid *pid, int fd)
+ 	struct file *file;
+ 	int ret;
+ 
++	/*
++	 * Require the target to be visible in the caller's pid namespace,
++	 * like the pidfs ioctls that grant access to its resources.
++	 */
++	if (!pid_vnr(pid))
++		return -EREMOTE;
++
+ 	task = get_pid_task(pid, PIDTYPE_PID);
+ 	if (!task)
+ 		return -ESRCH;
+@@ -908,9 +915,10 @@ static int pidfd_getfd(struct pid *pid, int fd)
+  *
+  * This syscall gets a copy of a file descriptor from another process
+  * based on the pidfd, and file descriptor number. It requires that
+- * the calling process has the ability to ptrace the process represented
+- * by the pidfd. The process which is having its file descriptor copied
+- * is otherwise unaffected.
++ * the process represented by the pidfd is visible in the caller's pid
++ * namespace and that the calling process has the ability to ptrace it.
++ * The process which is having its file descriptor copied is otherwise
++ * unaffected.
+  *
+  * Return: On success, a cloexec file descriptor is returned.
+  *         On error, a negative errno number will be returned.
+-- 
+2.47.3
+

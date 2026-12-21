@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhan Xusheng <zhanxusheng@xiaomi.com>
+Date: Fri, 20 Nov 2026 16:37:06 +0800
+Subject: [PATCH] mm/slab: restore the rcutree. prefix of the kvfree_rcu
+ parameters
+
+The move of kvfree_rcu() to mm/slab_common.c dropped the "rcutree."
+MODULE_PARAM_PREFIX, so rcu_min_cached_objs and
+rcu_delay_page_cache_fill_msec became slab_common.* and the documented
+rcutree.* names are silently ignored.  Restore the prefix; the
+slab_common.* names, never documented, stop working.
+
+Fixes: bbe658d65802 ("mm/slab: Move kvfree_rcu() into SLAB")
+Cc: stable@vger.kernel.org
+Signed-off-by: Zhan Xusheng <zhanxusheng@xiaomi.com>
+Reviewed-by: Harry Yoo (Meta) <harry@kernel.org>
+Reviewed-by: Vlastimil Babka (SUSE) <vbabka@kernel.org>
+Reviewed-by: Hao Li <hao.li@linux.dev>
+Link: https://patch.msgid.link/20261120083707.296481-1-zhanxusheng1024@gmail.com
+Signed-off-by: Harry Yoo (Meta) <harry@kernel.org>
+(cherry picked from commit 2197ea27ed0ff25cb294a3e6656ae6e0a23c8efd)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ mm/slab_common.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/slab_common.c b/mm/slab_common.c
+index 0dacccc2f8551..d825497d89688 100644
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -1308,6 +1308,10 @@ void __init kvfree_rcu_init(void)
+ 
+ #else /* CONFIG_KVFREE_RCU_BATCHED */
+ 
++/* Keep the prefix inherited from RCU */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "rcutree."
++
+ /*
+  * This rcu parameter is runtime-read-only. It reflects
+  * a minimum allowed number of objects which can be cached
+-- 
+2.47.3
+

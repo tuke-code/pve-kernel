@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Micka=C3=ABl=20Sala=C3=BCn?= <mic@digikod.net>
+Date: Tue, 10 Nov 2026 15:42:04 +0100
+Subject: [PATCH] userns: Let LSMs deny the CAP_SETFCAP snapshot for mapping
+ uid 0
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Commit db2e718a4798 ("capabilities: require CAP_SETFCAP to map uid 0")
+records in parent_could_setfcap whether the creator of a user namespace
+had CAP_SETFCAP, because a creator writing its own uid_map only has
+capabilities in the new namespace.  The snapshot uses cap_raised(), so a
+task whose LSM policy denies CAP_SETFCAP can still map uid 0 in a
+namespace it creates.
+
+Use security_capable() against the parent namespace instead: the
+creator's credentials still belong to it at this point, so commoncap
+returns the same result, and only LSM denials are added.
+
+Do not audit this check: creating a user namespace does not use
+CAP_SETFCAP, and most namespaces never map uid 0.  The uid_map write
+that later fails has no LSM audit record.
+
+Checking CAP_SETFCAP when the map is written would not work: the
+writer's credentials then belong to the new namespace, where commoncap
+grants the creator all capabilities.
+
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Josef Bacik <josef@toxicpanda.com>
+Cc: Paul Moore <paul@paul-moore.com>
+Cc: Serge Hallyn <serge@hallyn.com>
+Cc: stable@vger.kernel.org
+Fixes: db2e718a4798 ("capabilities: require CAP_SETFCAP to map uid 0")
+Signed-off-by: Mickaël Salaün <mic@digikod.net>
+Link: https://patch.msgid.link/20261110144205.2404088-1-mic@digikod.net
+Acked-by: Paul Moore <paul@paul-moore.com>
+Reviewed-by: Serge Hallyn <serge@hallyn.com>
+Reviewed-by: Bradley Morgan <bradley.morgan@linux.dev>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 2397c70f76451e3d6b8f85458229b8f93b1f5cb7)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ include/linux/user_namespace.h | 5 +++--
+ kernel/user_namespace.c        | 8 +++++++-
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index f25153e2a2a6e..c3fa8dffc0345 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -83,8 +83,9 @@ struct user_namespace {
+ 	kgid_t			group;
+ 	struct ns_common	ns;
+ 	unsigned long		flags;
+-	/* parent_could_setfcap: true if the creator if this ns had CAP_SETFCAP
+-	 * in its effective capability set at the child ns creation time. */
++	/* parent_could_setfcap: true if the creator of this ns could use
++	 * CAP_SETFCAP in the parent ns at the child ns creation time.
++	 */
+ 	bool			parent_could_setfcap;
+ 
+ #ifdef CONFIG_KEYS
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index 246265a8247b3..20ab8122321ae 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -133,7 +133,13 @@ int create_user_ns(struct cred *new)
+ 	if (!ns)
+ 		goto fail_dec;
+ 
+-	ns->parent_could_setfcap = cap_raised(new->cap_effective, CAP_SETFCAP);
++	/*
++	 * verify_root_map() relies on this once the creator only has
++	 * capabilities in the new namespace.  Let LSMs deny it, but do not
++	 * audit: the creator may never map uid 0.
++	 */
++	ns->parent_could_setfcap =
++		!security_capable(new, parent_ns, CAP_SETFCAP, CAP_OPT_NOAUDIT);
+ 
+ 	ret = ns_common_init(ns);
+ 	if (ret)
+-- 
+2.47.3
+

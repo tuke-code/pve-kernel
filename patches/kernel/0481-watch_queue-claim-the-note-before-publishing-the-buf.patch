@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 14 Dec 2026 10:43:32 +0100
+Subject: [PATCH] watch_queue: claim the note before publishing the buffer
+
+post_one_notification() finds a free note in the notes bitmap, copies
+the notification into it and publishes the buffer by bumping pipe->head
+with smp_store_release(). Afterwards it clears the note's bit in the
+bitmap to mark it as in use.
+
+But the reader doesn't take pipe->rd_wait.lock to consume a buffer.
+anon_pipe_read() reads pipe->head with smp_load_acquire() under
+pipe->mutex, copies the notification to userspace and calls
+pipe_update_tail(). That releases the buffer before it takes
+pipe->rd_wait.lock to move the tail and watch_queue_pipe_buf_release()
+gives the note back by setting its bit again.
+
+So a reader on another CPU can consume the notification and give the
+note back before post_one_notification() has marked it as in use:
+
+    CPU0                                CPU1
+    post_one_notification()
+      spin_lock_irq(&pipe->rd_wait.lock)
+      find_first_bit()
+      smp_store_release(&pipe->head)
+                                        anon_pipe_read()
+                                          smp_load_acquire(&pipe->head)
+                                          copy_page_to_iter()
+                                          pipe_update_tail()
+                                            pipe_buf_release()
+                                              set_bit(note)
+      test_and_clear_bit(note)
+
+The bit is still set when the reader sets it so that doesn't change
+anything. Then test_and_clear_bit() clears it and the note is marked as
+in use even though no buffer refers to it anymore. Nothing gives it
+back until the pipe is closed.
+
+So each time this happens the queue loses a note and once they're all
+gone every notification is dropped. And the loss isn't reported either
+because the pipe is empty. Key change notifications are the only user
+so a key watcher can silently stop getting notified.
+
+Note that this can't trigger the BUG(). Bits are only cleared by
+post_one_notification() under the watch queue lock and
+pipe->rd_wait.lock and the bit was found set under both of them.
+
+Fix this by clearing the bit before the buffer is published. A reader
+that sees the new head then also sees the cleared bit and only ever
+gives back a note that has been marked as in use.
+
+This has been there since notification pipes were added. The head
+update became a release in commit 2ed147f015af ("watch_queue: Fix lack
+of barrier/sync/lock between post and read") but the ordering didn't
+change.
+
+Fixes: c73be61cede5 ("pipe: Add general notification queue support")
+Cc: stable@vger.kernel.org
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Link: https://sashiko.dev/#/patchset/20261124033740.833270-1-nilayvaish%40google.com
+Link: https://patch.msgid.link/20261214-work-watch_queue-note_leak-v1-1-d8102fac90d7@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 59ac31b8d5820c54259615761e5cc4b4bb3644d3)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/watch_queue.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/watch_queue.c b/kernel/watch_queue.c
+index 453dcf613205a..337863289b03f 100644
+--- a/kernel/watch_queue.c
++++ b/kernel/watch_queue.c
+@@ -132,12 +132,18 @@ static bool post_one_notification(struct watch_queue *wqueue,
+ 	buf->offset = offset;
+ 	buf->len = len;
+ 	buf->flags = PIPE_BUF_FLAG_WHOLE;
+-	smp_store_release(&pipe->head, head + 1); /* vs pipe_read() */
+ 
+ 	if (!test_and_clear_bit(note, wqueue->notes_bitmap)) {
+ 		spin_unlock_irq(&pipe->rd_wait.lock);
+ 		BUG();
+ 	}
++
++	/*
++	 * Claim the note before publishing the buffer. A reader that sees the
++	 * new head can consume the buffer and give the note back without ever
++	 * taking ->rd_wait.lock.
++	 */
++	smp_store_release(&pipe->head, head + 1); /* vs pipe_read() */
+ 	wake_up_interruptible_sync_poll_locked(&pipe->rd_wait, EPOLLIN | EPOLLRDNORM);
+ 	done = true;
+ 
+-- 
+2.47.3
+

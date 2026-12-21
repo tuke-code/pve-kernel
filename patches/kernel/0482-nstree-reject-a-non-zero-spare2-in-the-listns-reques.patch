@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nikolai Dokutovich <ndokutovich@gmail.com>
+Date: Sat, 28 Nov 2026 17:06:22 +0300
+Subject: [PATCH] nstree: reject a non-zero spare2 in the listns() request
+
+struct ns_id_req documents @spare2 as reserved, and copy_ns_id_req()
+already rejects a non-zero @spare.  Reject a non-zero @spare2 the same
+way so that both reserved fields are validated consistently and the
+field can be given a meaning later without having to keep accepting
+callers that filled it with arbitrary bits.
+
+This makes kernels that already have listns() reject a value they used
+to accept; no valid caller has a reason to set the field.
+
+Fixes: 76b6f5dfb3fd ("nstree: add listns()")
+Cc: stable@vger.kernel.org
+Signed-off-by: Nikolai Dokutovich <ndokutovich@gmail.com>
+Link: https://patch.msgid.link/20261128140623.19-2-ndokutovich@gmail.com
+Reviewed-by: Jan Kara <jack@suse.cz>
+Reviewed-by: Bradley Morgan <bradley.morgan@linux.dev>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit cbb63452e6da3147f117914dae179dbccde6e216)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/nstree.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/nstree.c b/kernel/nstree.c
+index a756ae2e7881a..bced8e0e44d36 100644
+--- a/kernel/nstree.c
++++ b/kernel/nstree.c
+@@ -437,7 +437,7 @@ static int copy_ns_id_req(const struct ns_id_req __user *req,
+ 	ret = copy_struct_from_user(kreq, sizeof(*kreq), req, usize);
+ 	if (ret)
+ 		return ret;
+-	if (kreq->spare != 0)
++	if (kreq->spare != 0 || kreq->spare2 != 0)
+ 		return -EINVAL;
+ 	if (kreq->ns_type & ~NS_ALL)
+ 		return -EOPNOTSUPP;
+-- 
+2.47.3
+

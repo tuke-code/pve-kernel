@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Thu, 10 Dec 2026 15:01:15 +0100
+Subject: [PATCH] proc: don't end /proc before the pids
+
+Since commit f0c3b5093add ("[readdir] convert procfs") proc_readdir_de()
+returns 0 when it starts past its last entry and proc_root_readdir()
+stops there. So reading /proc from a position between its entries and
+the pids, after an lseek() or because an entry went away, never gets to
+the pids.
+
+Return 1 in that case again and let proc_root_readdir() call
+proc_readdir_de() directly. proc_readdir() and /proc/<pid>/net return 0
+to the VFS, otherwise old readdir() would report an entry it never got.
+The pidonly check moves to proc_root_readdir() as well. proc_lookup()
+keeps the generic directories off such a mount anyway.
+
+Fixes: f0c3b5093add ("[readdir] convert procfs")
+Cc: stable@vger.kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+Link: https://patch.msgid.link/20261210-work-readdir-kbuf-eofpos-v1-1-966b75e45e57@kernel.org
+(cherry picked from commit 169d33b334f4057b54c48713e45d82b3e623d706)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/proc/generic.c  | 11 +++--------
+ fs/proc/proc_net.c |  3 ++-
+ fs/proc/root.c     |  8 +++++---
+ 3 files changed, 10 insertions(+), 12 deletions(-)
+
+diff --git a/fs/proc/generic.c b/fs/proc/generic.c
+index b63f612d5ebf2..b560c5957abb3 100644
+--- a/fs/proc/generic.c
++++ b/fs/proc/generic.c
+@@ -301,7 +301,7 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
+ 	for (;;) {
+ 		if (!de) {
+ 			read_unlock(&proc_subdir_lock);
+-			return 0;
++			return 1;
+ 		}
+ 		if (!i)
+ 			break;
+@@ -330,13 +330,8 @@ int proc_readdir_de(struct file *file, struct dir_context *ctx,
+ 
+ int proc_readdir(struct file *file, struct dir_context *ctx)
+ {
+-	struct inode *inode = file_inode(file);
+-	struct proc_fs_info *fs_info = proc_sb_info(inode->i_sb);
+-
+-	if (fs_info->pidonly == PROC_PIDONLY_ON)
+-		return 1;
+-
+-	return proc_readdir_de(file, ctx, PDE(inode));
++	proc_readdir_de(file, ctx, PDE(file_inode(file)));
++	return 0;
+ }
+ 
+ /*
+diff --git a/fs/proc/proc_net.c b/fs/proc/proc_net.c
+index 184cddeb8215c..72194365907e9 100644
+--- a/fs/proc/proc_net.c
++++ b/fs/proc/proc_net.c
+@@ -333,7 +333,8 @@ static int proc_tgid_net_readdir(struct file *file, struct dir_context *ctx)
+ 	ret = -EINVAL;
+ 	net = get_proc_task_net(file_inode(file));
+ 	if (net != NULL) {
+-		ret = proc_readdir_de(file, ctx, net->proc_net);
++		proc_readdir_de(file, ctx, net->proc_net);
++		ret = 0;
+ 		put_net(net);
+ 	}
+ 	return ret;
+diff --git a/fs/proc/root.c b/fs/proc/root.c
+index 0f91005594710..e342b2953e25b 100644
+--- a/fs/proc/root.c
++++ b/fs/proc/root.c
+@@ -410,10 +410,12 @@ static struct dentry *proc_root_lookup(struct inode * dir, struct dentry * dentr
+ 
+ static int proc_root_readdir(struct file *file, struct dir_context *ctx)
+ {
++	struct inode *inode = file_inode(file);
++
+ 	if (ctx->pos < FIRST_PROCESS_ENTRY) {
+-		int error = proc_readdir(file, ctx);
+-		if (unlikely(error <= 0))
+-			return error;
++		if (proc_sb_info(inode->i_sb)->pidonly != PROC_PIDONLY_ON &&
++		    !proc_readdir_de(file, ctx, PDE(inode)))
++			return 0;
+ 		ctx->pos = FIRST_PROCESS_ENTRY;
+ 	}
+ 
+-- 
+2.47.3
+

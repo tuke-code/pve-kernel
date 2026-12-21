@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mani Tofigh <mt4022@columbia.edu>
+Date: Tue, 27 Oct 2026 16:09:23 -0400
+Subject: [PATCH] exit: use READ_ONCE() to read mm->owner
+
+mm->owner is written with WRITE_ONCE() when ownership moves to another
+task, but mm_update_next_owner() reads it with a plain load.  The race
+is expected, so read it with READ_ONCE() to match the writer.
+
+  [   14.915975] BUG: KCSAN: data-race in mm_update_next_owner / try_to_set_owner
+
+  [   14.916154] write (marked) to 0xff11000004471b80 of 8 bytes by task 71 on cpu 0:
+  [   14.916204]  try_to_set_owner+0x100/0x140
+  [   14.916302]  mm_update_next_owner+0x177/0x300
+  ...
+
+  [   14.917246] read to 0xff11000004471b80 of 8 bytes by task 75 on cpu 1:
+  [   14.917293]  mm_update_next_owner+0x2a/0x300
+  [   14.917396]  do_exit+0x575/0x18b0
+  ...
+
+  [   14.923906] value changed: 0xff1100002ec04180 -> 0xff1100002ed3a0c0
+
+Found with KCSAN while fuzzing under a deterministic hypervisor that's
+currently under development.
+
+Signed-off-by: Mani Tofigh <mt4022@columbia.edu>
+Link: https://patch.msgid.link/20261027-kcsan-exit-v1-1-7c0429a29bc0@columbia.edu
+Fixes: cf475ad28ac3 ("cgroups: add an owner to the mm_struct")
+Cc: stable@vger.kernel.org
+Acked-by: Balbir Singh <balbirs@nvidia.com>
+Acked-by: Oleg Nesterov <oleg@redhat.com>
+Reviewed-by: Bradley Morgan <brads@mainlining.org>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 4a3b05a191ed84099d4ffaff7d29f73f08d27408)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/exit.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/exit.c b/kernel/exit.c
+index b5b3725a67260..97a30420e118c 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -501,7 +501,7 @@ void mm_update_next_owner(struct mm_struct *mm)
+ 	 * If the exiting or execing task is not the owner, it's
+ 	 * someone else's problem.
+ 	 */
+-	if (mm->owner != p)
++	if (READ_ONCE(mm->owner) != p)
+ 		return;
+ 	/*
+ 	 * The current owner is exiting/execing and there are no other
+-- 
+2.47.3
+

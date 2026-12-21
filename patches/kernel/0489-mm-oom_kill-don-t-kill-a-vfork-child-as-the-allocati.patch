@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Tue, 24 Nov 2026 15:41:59 +0100
+Subject: [PATCH] mm/oom_kill: don't kill a vfork() child as the allocating
+ task
+
+With vm.oom_kill_allocating_task the oom killer doesn't look for a
+victim. It kills the task that ran into the oom if that task has an mm,
+can be killed and doesn't have oom_score_adj -1000.
+
+It doesn't ask whether the task is a vfork() child. A vfork() child
+borrows the mm of the process that created it and it has an
+oom_score_adj of its own. If it's the one that allocates
+__oom_kill_process() kills it and everyone else on the mm. So the parent
+is killed without anyone looking at its oom_score_adj:
+
+  oom-child invoked oom-killer: gfp_mask=0x140dca(GFP_HIGHUSER_MOVABLE|__GFP_ZERO|__GFP_COMP), order=0, oom_score_adj=1000
+  Out of memory (oom_kill_allocating_task): Killed process 116 (oom-child) total-vm:550336kB, anon-rss:260504kB, file-rss:0kB, shmem-rss:520kB, UID:0 pgtables:556kB oom_score_adj:1000
+
+Here the parent has oom_score_adj -1000. A task with 1.5G of memory and
+oom_score_adj 1000 sits right next to them and isn't touched.
+
+Commit b18dc5f291c0 ("mm, oom: skip vforked tasks from being selected")
+made the selection skip a vfork() child. And since commit 97fd49c2355f
+("mm, oom: kill all tasks sharing the mm") a task with oom_score_adj
+-1000 on the mm of the victim isn't spared anymore. That commit goes by
+processes that share an mm having the same oom_score_adj and accepts
+that a vfork() child with -1000 dies with a victim. It doesn't think of
+a vfork() child as the victim. And the allocating task doesn't go
+through the selection.
+
+So don't take the shortcut for a vfork() child and let the scan find a
+victim. It skips the child and scores the process the mm belongs to like
+everyone else. If that process is selected the child goes down with it.
+
+Killing the child alone wouldn't work here. It wouldn't free any memory
+and the page allocator would call the oom killer again and get the same
+task. A test kernel that did that killed the child 4727 times in 3.3
+seconds while everyone else was left alone.
+
+Note that with the sysctl set a vfork() child that runs into an oom now
+causes the scan over all tasks that the sysctl is there to avoid. And if
+the scan doesn't find anyone the kernel panics where it used to kill the
+child and its parent. That can happen in an oom that is constrained to a
+cpuset or a memory policy the parent isn't eligible for. All of that is
+what a kernel without the sysctl does. Update the documentation of the
+sysctl.
+
+Fixes: 97fd49c2355f ("mm, oom: kill all tasks sharing the mm")
+Cc: stable@vger.kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit bed09e74230a3d79f0f92496363a17ad8834cc6d)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ Documentation/admin-guide/sysctl/vm.rst | 3 +++
+ mm/oom_kill.c                           | 7 ++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/admin-guide/sysctl/vm.rst b/Documentation/admin-guide/sysctl/vm.rst
+index 97e12359775c9..d5282a354715a 100644
+--- a/Documentation/admin-guide/sysctl/vm.rst
++++ b/Documentation/admin-guide/sysctl/vm.rst
+@@ -816,6 +816,9 @@ If this is set to non-zero, the OOM killer simply kills the task that
+ triggered the out-of-memory condition.  This avoids the expensive
+ tasklist scan.
+ 
++A task that is in the middle of a vfork() is an exception.  It runs on
++the memory of its parent, so the tasklist is scanned instead.
++
+ If panic_on_oom is selected, it takes precedence over whatever value
+ is used in oom_kill_allocating_task.
+ 
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 5c6c95c169ee8..60a74f33cf9ae 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -1158,10 +1158,15 @@ bool out_of_memory(struct oom_control *oc)
+ 		oc->nodemask = NULL;
+ 	check_panic_on_oom(oc);
+ 
++	/*
++	 * A vfork() child doesn't stand for the mm it has borrowed. Leave it
++	 * to the scan, which skips the child as well.
++	 */
+ 	if (!is_memcg_oom(oc) && sysctl_oom_kill_allocating_task &&
+ 	    current->mm && !oom_unkillable_task(current) &&
+ 	    oom_cpuset_eligible(current, oc) &&
+-	    current->signal->oom_score_adj != OOM_SCORE_ADJ_MIN) {
++	    current->signal->oom_score_adj != OOM_SCORE_ADJ_MIN &&
++	    !in_vfork(current)) {
+ 		get_task_struct(current);
+ 		oc->chosen = current;
+ 		oom_kill_process(oc, "Out of memory (oom_kill_allocating_task)");
+-- 
+2.47.3
+

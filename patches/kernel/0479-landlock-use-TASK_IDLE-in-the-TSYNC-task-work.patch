@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Tue, 8 Dec 2026 13:04:27 +0100
+Subject: [PATCH] landlock: use TASK_IDLE in the TSYNC task work
+
+Once a sibling prepared its credentials in restrict_one_thread() it
+waits for the calling thread to tell it to commit or abort and it does
+so in TASK_UNINTERRUPTIBLE. But the calling thread only gets there once
+every other sibling prepared as well. A single sibling that sleeps in
+vfork() keeps all of them waiting for as long as the vfork() child
+likes.
+
+The hung task detector reports TASK_UNINTERRUPTIBLE tasks that weren't
+scheduled for hung_task_timeout_secs. So an unprivileged task can
+produce hung task warnings at will and panic the machine if
+kernel.hung_task_panic is set:
+
+  INFO: task P-S1:183 blocked for more than 5 seconds.
+  Call Trace:
+   <TASK>
+   __schedule+0x1694/0x4b10
+   schedule+0xe0/0x2e0
+   schedule_timeout+0x1ab/0x290
+   wait_for_completion+0x199/0x3b0
+   restrict_one_thread_callback+0x451/0xab0
+   task_work_run+0x12c/0x240
+   get_signal+0x1ab/0x1e80
+   arch_do_signal_or_restart+0xc8/0x700
+   exit_to_user_mode_loop+0xd8/0x560
+   do_syscall_64+0x412/0x600
+   entry_SYSCALL_64_after_hwframe+0x77/0x7f
+
+Wait in TASK_IDLE instead. The calling thread waits for the siblings
+interruptibly and releases them on any signal and a fatal signal always
+reaches it as well. So there's no point in being killable.
+
+Fixes: 42fc7e6543f6 ("landlock: Multithreading support for landlock_restrict_self()")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261208-work-landlock-tsync-v3-1-1ae3f5699eff@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 111ba87e521a369ac7bc061c28addb7666b7c8ce)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ security/landlock/tsync.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/security/landlock/tsync.c b/security/landlock/tsync.c
+index 4d4427ba8d939..9fd004a690763 100644
+--- a/security/landlock/tsync.c
++++ b/security/landlock/tsync.c
+@@ -124,8 +124,13 @@ static void restrict_one_thread(struct tsync_shared_context *ctx)
+ 	/*
+ 	 * Wait for signal from calling thread that it's safe to read the
+ 	 * preparation error now and we are ready to commit (or abort).
++	 *
++	 * A sibling that doesn't get to run its task work holds this up for
++	 * as long as it likes, so don't trip the hung task detector.  There's
++	 * no need to be killable.  A fatal signal interrupts the calling
++	 * thread as well and it releases us right away.
+ 	 */
+-	wait_for_completion(&ctx->ready_to_commit);
++	wait_for_completion_state(&ctx->ready_to_commit, TASK_IDLE);
+ 
+ 	/* Abort the commit if any of the other threads had an error. */
+ 	err = atomic_read(&ctx->preparation_error);
+-- 
+2.47.3
+
