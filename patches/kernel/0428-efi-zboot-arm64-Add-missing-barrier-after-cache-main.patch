@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Tue, 10 Nov 2026 12:58:21 +0100
+Subject: [PATCH] efi/zboot: arm64: Add missing barrier after cache maintenance
+
+Prevent the I-cache from fetching stale data by issuing a barrier after
+the data cache maintenance completes but before performing the I-cache
+maintenance.
+
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+(cherry picked from commit aa0d120a62da911101a4c2e266bd5adc1368064c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/firmware/efi/libstub/arm64.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/firmware/efi/libstub/arm64.c b/drivers/firmware/efi/libstub/arm64.c
+index e57cd3de0a00f..d35c6dd766010 100644
+--- a/drivers/firmware/efi/libstub/arm64.c
++++ b/drivers/firmware/efi/libstub/arm64.c
+@@ -109,6 +109,7 @@ void efi_cache_sync_image(unsigned long image_base,
+ 		} while (size >= lsize);
+ 	}
+ 
++	dsb(ish);
+ 	asm("ic ialluis");
+ 	dsb(ish);
+ 	isb();
+-- 
+2.47.3
+

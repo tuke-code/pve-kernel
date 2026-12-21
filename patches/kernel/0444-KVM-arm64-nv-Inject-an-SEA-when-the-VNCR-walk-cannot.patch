@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jia He <justin.he@arm.com>
+Date: Sat, 5 Dec 2026 10:38:43 +0000
+Subject: [PATCH] KVM: arm64: nv: Inject an SEA when the VNCR walk cannot set
+ the AF
+
+With TCR_EL2.HA set and AF clear, the VNCR stage-1 walk tries to
+update the leaf descriptor. If the table is in a read-only memslot,
+__kvm_at_swap_desc() returns -EPERM and walk_s1() records an SEA on
+the table walk. The VNCR walk uses the EL2&0 regime, so nested stage-2
+permissions do not enter into this case.
+
+kvm_handle_vncr_abort() ignores -EPERM and re-enters the guest, which
+takes the same abort again. Handle -EPERM and inject the recorded SEA.
+
+On Neoverse-N2 the unpatched case took about 1.3 million exits in five
+seconds. With the fix the guest received a level-3 table-walk SEA.
+
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/all/sashiko-outbox-230439@kernel.org/
+Fixes: bff8aa213dee ("KVM: arm64: Implement HW access flag management in stage-1 SW PTW")
+Reviewed-by: Yuan Yao <yaoyuan@linux.alibaba.com>
+Signed-off-by: Jia He <justin.he@arm.com>
+Link: https://patch.msgid.link/20261205103844.3405166-3-justin.he@arm.com
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+(cherry picked from commit 553057b66907826e4d78334a2f85c8eb22d22dca)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ arch/arm64/kvm/nested.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/kvm/nested.c b/arch/arm64/kvm/nested.c
+index d657936f40a0b..b1ac085d7317d 100644
+--- a/arch/arm64/kvm/nested.c
++++ b/arch/arm64/kvm/nested.c
+@@ -1476,6 +1476,7 @@ int kvm_handle_vncr_abort(struct kvm_vcpu *vcpu)
+ 	case -EINVAL:
+ 	case -ENOENT:
+ 	case -EACCES:
++	case -EPERM:
+ 		/*
+ 		 * Translation failed, inject the corresponding
+ 		 * exception back to EL2.
+-- 
+2.47.3
+

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dan Carpenter <dan@pereq.eu>
+Date: Wed, 2 Dec 2026 13:09:00 +0300
+Subject: [PATCH] KVM: arm64: nv: Check for pending unmaps in AT fast path
+
+Once KVM sets ->pending_unmap to true then we are not supposed to
+use the shadow MMU.  Test for that in __kvm_at_s1e01_fast() and fall
+back to the slow path which does not use the shadow MMU.
+
+Fixes: c268f204f7c5 ("KVM: arm64: nv: Punt stage-2 recycling to a vCPU request")
+Signed-off-by: Dan Carpenter <dan@pereq.eu>
+Link: https://patch.msgid.link/20261202-nv-tcr2-v4_send-v4-5-6baf9cfdae8e@pereq.eu
+Signed-off-by: Marc Zyngier <maz@kernel.org>
+(cherry picked from commit e409316f7bff5e6e101439727d5e080f1597f5cb)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ arch/arm64/kvm/at.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/kvm/at.c b/arch/arm64/kvm/at.c
+index 70c96df3d5c66..391e95cde4ddc 100644
+--- a/arch/arm64/kvm/at.c
++++ b/arch/arm64/kvm/at.c
+@@ -1382,7 +1382,7 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
+ 	 * happens, admit defeat immediately and use the SW (slow) path.
+ 	 */
+ 	mmu = lookup_s2_mmu(vcpu);
+-	if (!mmu)
++	if (!mmu || mmu->pending_unmap)
+ 		return par;
+ 
+ 	if (*this_cpu_ptr(mmu->last_vcpu_ran) != vcpu->vcpu_idx)
+-- 
+2.47.3
+
