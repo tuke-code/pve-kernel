@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Zijlstra <peterz@infradead.org>
+Date: Wed, 18 Nov 2026 14:15:11 +0100
+Subject: [PATCH] perf/core: Fix perf_pmu_register() sysfs race
+
+Only expose the sysfs files after fully initializing the data they expose.
+
+Reported-by: Hanxiang Xu <xuhx@hust.edu.cn>
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Signed-off-by: Ingo Molnar <mingo@kernel.org>
+Cc: <stable@vger.kernel.org>
+(cherry picked from commit dd1e556d9a5aef3e731fbe31ae43d9b4eaf05c1b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/events/core.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/kernel/events/core.c b/kernel/events/core.c
+index 1da0da5654c4d..51e17d185d246 100644
+--- a/kernel/events/core.c
++++ b/kernel/events/core.c
+@@ -13045,12 +13045,6 @@ int perf_pmu_register(struct pmu *_pmu, const char *name, int type)
+ 	pmu->type = pmu_type.id;
+ 	atomic_set(&pmu->exclusive_cnt, 0);
+ 
+-	if (pmu_bus_running && !pmu->dev) {
+-		int ret = pmu_dev_alloc(pmu);
+-		if (ret)
+-			return ret;
+-	}
+-
+ 	pmu->cpu_pmu_context = alloc_percpu(struct perf_cpu_pmu_context *);
+ 	if (!pmu->cpu_pmu_context)
+ 		return -ENOMEM;
+@@ -13069,6 +13063,12 @@ int perf_pmu_register(struct pmu *_pmu, const char *name, int type)
+ 		__perf_mux_hrtimer_init(cpc, cpu);
+ 	}
+ 
++	if (pmu_bus_running && !pmu->dev) {
++		int ret = pmu_dev_alloc(pmu);
++		if (ret)
++			return ret;
++	}
++
+ 	if (!pmu->start_txn) {
+ 		if (pmu->pmu_enable) {
+ 			/*
+-- 
+2.47.3
+

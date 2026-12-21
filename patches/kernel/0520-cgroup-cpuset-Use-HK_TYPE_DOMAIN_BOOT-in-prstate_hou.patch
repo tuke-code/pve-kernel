@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ridong Chen <chenridong@xiaomi.com>
+Date: Wed, 9 Dec 2026 21:07:17 +0800
+Subject: [PATCH] cgroup/cpuset: Use HK_TYPE_DOMAIN_BOOT in
+ prstate_housekeeping_conflict()
+
+Since commit 3bfe47967191 ("cgroup/cpuset: Move
+housekeeping_update()/rebuild_sched_domains() together"),
+HK_TYPE_DOMAIN is only updated at the end of a cpuset operation, while
+isolated_cpus is updated right away.
+
+So in prstate_housekeeping_conflict(), a CPU just released by an
+isolated partition is not counted as a housekeeping CPU, and another
+isolated partition checked in the same operation may fail with
+PERR_HKEEPING.
+
+For example, with nohz_full=0,3-7, P is a root partition with CPUs 1-7,
+and its children A and C are isolated partitions with CPU 1 and 2. C is
+invalid as no housekeeping CPU is left. Writing 2-7 to
+P/cpuset.cpus.exclusive gives CPU 1 back to the top cpuset, but C stays
+invalid.
+
+isolated_cpus is already removed in the next line, so use
+HK_TYPE_DOMAIN_BOOT instead.
+
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Link: https://sashiko.dev/#/patchset/20261208112928.753766-1-ridong.chen%40linux.dev?part=12
+Fixes: 3bfe47967191 ("cgroup/cpuset: Move housekeeping_update()/rebuild_sched_domains() together")
+Cc: stable@vger.kernel.org # v7.0+
+Signed-off-by: Ridong Chen <chenridong@xiaomi.com>
+Reviewed-by: Waiman Long <longman@redhat.com>
+Signed-off-by: Tejun Heo <tj@kernel.org>
+(cherry picked from commit 13fbbf5706029fbf10c00ca9b85774e88ba8e22c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/cgroup/cpuset.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/cgroup/cpuset.c b/kernel/cgroup/cpuset.c
+index 8f5d69cab09f4..c0282ab08d1ce 100644
+--- a/kernel/cgroup/cpuset.c
++++ b/kernel/cgroup/cpuset.c
+@@ -1459,8 +1459,12 @@ static bool prstate_housekeeping_conflict(int new_prs, int parent_prs,
+ 		}
+ 	}
+ 
++	/*
++	 * HK_TYPE_DOMAIN is only updated at the end of a cpuset operation,
++	 * use HK_TYPE_DOMAIN_BOOT with the current isolated_cpus instead.
++	 */
+ 	cpumask_and(full_hk_cpus, housekeeping_cpumask(HK_TYPE_KERNEL_NOISE),
+-		    housekeeping_cpumask(HK_TYPE_DOMAIN));
++		    housekeeping_cpumask(HK_TYPE_DOMAIN_BOOT));
+ 	cpumask_andnot(full_hk_cpus, full_hk_cpus, isolated_cpus);
+ 	cpumask_and(full_hk_cpus, full_hk_cpus, cpu_active_mask);
+ 	res = !cpumask_weight_andnot(full_hk_cpus, new_cpus);
+-- 
+2.47.3
+
