@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 16 Nov 2026 12:03:52 +0100
+Subject: [PATCH] ovl: take freeze protection when storing the uuid
+
+ovl_init_uuid_xattr() stores the persistent uuid in an xattr on the
+upper root. That happens after ovl_make_workdir() dropped its write
+access to the upper mount and before ovl_get_indexdir() takes it
+again. So a freeze of the upper filesystem that lands in between lets
+the mount modify a frozen filesystem.
+
+Take write access to the upper mount around the xattr update.
+
+Fixes: d9544c1b0d9e ("ovl: store persistent uuid/fsid with uuid=on")
+Cc: stable@vger.kernel.org
+Reviewed-by: Amir Goldstein <amir73il@gmail.com>
+Link: https://patch.msgid.link/20261116-work-fs-frozen_writes-v2-12-ecc4a2aac40e@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit b22fd9fd2109de9199c6921b814ac550740833a5)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/overlayfs/util.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/fs/overlayfs/util.c b/fs/overlayfs/util.c
+index c0972b19741a6..3d988f5c06df4 100644
+--- a/fs/overlayfs/util.c
++++ b/fs/overlayfs/util.c
+@@ -838,8 +838,12 @@ bool ovl_init_uuid_xattr(struct super_block *sb, struct ovl_fs *ofs,
+ 
+ 	/* Try to store persistent uuid */
+ 	set = true;
+-	res = ovl_setxattr(ofs, upperpath->dentry, OVL_XATTR_UUID, uuid.b,
+-			   UUID_SIZE);
++	res = mnt_want_write(ovl_upper_mnt(ofs));
++	if (!res) {
++		res = ovl_setxattr(ofs, upperpath->dentry, OVL_XATTR_UUID,
++				   uuid.b, UUID_SIZE);
++		mnt_drop_write(ovl_upper_mnt(ofs));
++	}
+ 	if (res)
+ 		goto fail;
+ 
+-- 
+2.47.3
+

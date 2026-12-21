@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paulo Alcantara <pc@manguebit.org>
+Date: Wed, 9 Dec 2026 15:17:47 -0300
+Subject: [PATCH] smb: client: compare lock owners in byte-range lock conflict
+ checks
+
+Since deferred close, independent opens of a file may share the same
+cifsFileInfo and SMB handle, so comparing fids no longer tells whether
+two locks belong to the same owner.  cifs_find_fid_lock_conflict()
+therefore lets OFD locks from different opens, or a shared lock on top
+of another owner's exclusive lock in the same process, through to the
+server, and the VFS rejects them afterwards.  The entry and the server
+lock are then left behind and block every later overlapping lock.
+
+Compare lock owners as well as tgids when checking lock requests, as
+SMB1 locks are held by pid on the server.  A flock lock and a POSIX or
+OFD lock never conflict in the VFS, so keep letting a shared one stack
+on the other through the same handle in the same process.
+
+Fixes: c3f207ab29f7 ("cifs: Deferred close for files")
+Reported-by: Rob Swindell <rob@synchro.net>
+Closes: https://lore.kernel.org/linux-cifs/7a4fe014-a4c8-469c-83bf-17f3b8669920@synchro.net/
+Cc: stable@vger.kernel.org
+Reviewed-by: David Howells <dhowells@redhat.com>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+Link: https://patch.msgid.link/20261213161520.1603884-10-pc@manguebit.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit d7980e3448cd0baf005ad955f705d95de135b5f1)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/smb/client/cifsproto.h |  3 ++-
+ fs/smb/client/file.c      | 35 +++++++++++++++++++++++------------
+ 2 files changed, 25 insertions(+), 13 deletions(-)
+
+diff --git a/fs/smb/client/cifsproto.h b/fs/smb/client/cifsproto.h
+index 4ede8b1f5d83b..24a5eb282c6fc 100644
+--- a/fs/smb/client/cifsproto.h
++++ b/fs/smb/client/cifsproto.h
+@@ -248,7 +248,8 @@ void cifs_reopen_persistent_handles(struct cifs_tcon *tcon);
+ 
+ bool cifs_find_lock_conflict(struct cifsFileInfo *cfile, __u64 offset,
+ 			     __u64 length, __u8 type, __u16 flags,
+-			     struct cifsLockInfo **conf_lock, int rw_check);
++			     fl_owner_t owner, struct cifsLockInfo **conf_lock,
++			     int rw_check);
+ void cifs_add_pending_open(struct cifs_fid *fid, struct tcon_link *tlink,
+ 			   struct cifs_pending_open *open);
+ void cifs_add_pending_open_locked(struct cifs_fid *fid,
+diff --git a/fs/smb/client/file.c b/fs/smb/client/file.c
+index 894ba55a56df9..243325806c581 100644
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@ -2019,11 +2019,20 @@ cifs_del_lock_waiters(struct cifsLockInfo *lock)
+ #define CIFS_READ_OP	1
+ #define CIFS_WRITE_OP	2
+ 
++static inline bool may_stack_lock(struct cifsLockInfo *li, fl_owner_t owner,
++				  __u16 flags, int rw_check)
++{
++	if (current->tgid != li->pid)
++		return false;
++	return rw_check != CIFS_LOCK_OP || li->owner == owner ||
++	       ((li->flags ^ flags) & FL_FLOCK);
++}
++
+ /* @rw_check : 0 - no op, 1 - read, 2 - write */
+ static bool
+ cifs_find_fid_lock_conflict(struct cifs_fid_locks *fdlocks, __u64 offset,
+ 			    __u64 length, __u8 type, __u16 flags,
+-			    struct cifsFileInfo *cfile,
++			    fl_owner_t owner, struct cifsFileInfo *cfile,
+ 			    struct cifsLockInfo **conf_lock, int rw_check)
+ {
+ 	struct cifsLockInfo *li;
+@@ -2043,10 +2052,12 @@ cifs_find_fid_lock_conflict(struct cifs_fid_locks *fdlocks, __u64 offset,
+ 		}
+ 		if ((type & server->vals->shared_lock_type) &&
+ 		    ((server->ops->compare_fids(cfile, cur_cfile) &&
+-		     current->tgid == li->pid) || type == li->type))
++		      may_stack_lock(li, owner, flags, rw_check)) ||
++		     type == li->type))
+ 			continue;
+ 		if (rw_check == CIFS_LOCK_OP &&
+ 		    (flags & FL_OFDLCK) && (li->flags & FL_OFDLCK) &&
++		    li->owner == owner &&
+ 		    server->ops->compare_fids(cfile, cur_cfile))
+ 			continue;
+ 		if (conf_lock)
+@@ -2058,7 +2069,7 @@ cifs_find_fid_lock_conflict(struct cifs_fid_locks *fdlocks, __u64 offset,
+ 
+ bool
+ cifs_find_lock_conflict(struct cifsFileInfo *cfile, __u64 offset, __u64 length,
+-			__u8 type, __u16 flags,
++			__u8 type, __u16 flags, fl_owner_t owner,
+ 			struct cifsLockInfo **conf_lock, int rw_check)
+ {
+ 	bool rc = false;
+@@ -2067,8 +2078,8 @@ cifs_find_lock_conflict(struct cifsFileInfo *cfile, __u64 offset, __u64 length,
+ 
+ 	list_for_each_entry(cur, &cinode->llist, llist) {
+ 		rc = cifs_find_fid_lock_conflict(cur, offset, length, type,
+-						 flags, cfile, conf_lock,
+-						 rw_check);
++						 flags, owner, cfile,
++						 conf_lock, rw_check);
+ 		if (rc)
+ 			break;
+ 	}
+@@ -2096,8 +2107,8 @@ cifs_lock_test(struct cifsFileInfo *cfile, __u64 offset, __u64 length,
+ 	down_read(&cinode->lock_sem);
+ 
+ 	exist = cifs_find_lock_conflict(cfile, offset, length, type,
+-					flock->c.flc_flags, &conf_lock,
+-					CIFS_LOCK_OP);
++					flock->c.flc_flags, flock->c.flc_owner,
++					&conf_lock, CIFS_LOCK_OP);
+ 	if (exist) {
+ 		flock->fl_start = conf_lock->offset;
+ 		flock->fl_end = conf_lock->offset + conf_lock->length - 1;
+@@ -2144,8 +2155,8 @@ cifs_lock_add_if(struct cifsFileInfo *cfile, struct cifsLockInfo *lock,
+ 	cifs_down_write(&cinode->lock_sem);
+ 
+ 	exist = cifs_find_lock_conflict(cfile, lock->offset, lock->length,
+-					lock->type, lock->flags, &conf_lock,
+-					CIFS_LOCK_OP);
++					lock->type, lock->flags, lock->owner,
++					&conf_lock, CIFS_LOCK_OP);
+ 	if (!exist && cinode->can_cache_brlcks) {
+ 		list_add_tail(&lock->llist, &cfile->llist->locks);
+ 		up_write(&cinode->lock_sem);
+@@ -3382,7 +3393,7 @@ cifs_writev(struct kiocb *iocb, struct iov_iter *from)
+ 	if ((cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NOPOSIXBRL) &&
+ 	    (cifs_find_lock_conflict(cfile, iocb->ki_pos, iov_iter_count(from),
+ 				     server->vals->exclusive_lock_type, 0,
+-				     NULL, CIFS_WRITE_OP))) {
++				     NULL, NULL, CIFS_WRITE_OP))) {
+ 		rc = -EACCES;
+ 		goto out;
+ 	}
+@@ -3539,7 +3550,7 @@ cifs_strict_readv(struct kiocb *iocb, struct iov_iter *to)
+ 		if (!cifs_find_lock_conflict(
+ 			    cfile, iocb->ki_pos, iov_iter_count(to),
+ 			    tcon->ses->server->vals->shared_lock_type,
+-			    0, NULL, CIFS_READ_OP))
++			    0, NULL, NULL, CIFS_READ_OP))
+ 			rc = netfs_unbuffered_read_iter_locked(iocb, to);
+ 		up_read(&cinode->lock_sem);
+ 		netfs_end_io_direct(inode);
+@@ -3552,7 +3563,7 @@ cifs_strict_readv(struct kiocb *iocb, struct iov_iter *to)
+ 		if (!cifs_find_lock_conflict(
+ 			    cfile, iocb->ki_pos, iov_iter_count(to),
+ 			    tcon->ses->server->vals->shared_lock_type,
+-			    0, NULL, CIFS_READ_OP))
++			    0, NULL, NULL, CIFS_READ_OP))
+ 			rc = filemap_read(iocb, to, 0);
+ 		up_read(&cinode->lock_sem);
+ 		netfs_end_io_read(inode);
+-- 
+2.47.3
+

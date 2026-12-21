@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sun, 11 Oct 2026 17:56:01 +0200
+Subject: [PATCH] super: don't put the remount context under s_umount
+
+do_emergency_remount_callback() is called from __iterate_supers() with
+s_umount held exclusively. It creates a reconfigure context for the
+superblock and fs_context_for_reconfigure() takes an active reference
+for it. put_fs_context() drops that reference via deactivate_super()
+while s_umount is still held.
+
+The iterator itself only holds a passive reference. So if the
+filesystem is unmounted while reconfigure_super() runs, the umount drops
+the mount's active reference without ever taking s_umount because
+atomic_add_unless() in deactivate_super() sees the context's reference.
+Now the context holds the last active reference and we're fscked:
+put_fs_context() ends up in deactivate_super() which tries to take
+s_umount again and the kworker deadlocks on itself:
+
+  WARNING: possible recursive locking detected
+  kworker/1:1/53 is trying to acquire lock:
+  (&type->s_umount_key#26){+.+.}-{4:4}, at: deactivate_super+0x6f/0x90
+  but task is already holding lock:
+  (&type->s_umount_key#26){+.+.}-{4:4}, at: super_lock+0x188/0x3a0
+  ...
+   down_write+0x90/0x1e0
+   deactivate_super+0x6f/0x90
+   put_fs_context+0xb1/0x7d0
+   __iterate_supers+0x33d/0x410
+   do_emergency_remount+0x20/0x40
+
+"Emergency Remount complete" is never printed and the superblock's
+s_umount stays held forever. Everything that needs it hangs after that,
+including sync(2) and thus the clean reboot that usually follows a
+sysrq-u. The window is all of reconfigure_super(), i.e., syncing a
+read-write filesystem, so an umount racing with sysrq-u hits this
+easily.
+
+Iterate without holding s_umount and take it in the callback instead.
+The context's active reference keeps the superblock alive while we hold
+s_umount and we only drop it after we released s_umount again. If it is
+the last reference deactivate_super() takes s_umount and shuts the
+filesystem down, just as the umount would have done.
+
+Reproducer. sysrq-u remounts every block filesystem read-only, so use a
+throwaway VM. It needs CONFIG_SCSI_DEBUG and CONFIG_MAGIC_SYSRQ. The
+scsi_debug delay keeps reconfigure_super() busy writing back the dirty
+data long enough for the umount to land in the window:
+
+  modprobe scsi_debug dev_size_mb=256
+  dev=/dev/sda        # the scsi_debug disk
+  mkfs.ext4 -q $dev
+  mount $dev /mnt
+  dd if=/dev/zero of=/mnt/dirty bs=1M count=32
+  echo 20 > /sys/bus/pseudo/drivers/scsi_debug/delay
+  echo u > /proc/sysrq-trigger
+  sleep 1
+  umount /mnt
+  # lockdep: possible recursive locking detected in
+  # do_emergency_remount(), "Emergency Remount complete" never shows up
+  # and sync hangs.
+
+Without the fix this reproduces on the first run on v7.3-rc6. With the
+fix the remount completes and the kworker shuts the filesystem down.
+
+Fixes: 8d0347f6c3a9 ("convert do_remount_sb() to fs_context")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261011-work-super-fixes-core-v1-1-c727176c5b53@kernel.org
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 20a1c40b114bb0855a53bb318281347e903c389c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/super.c | 27 +++++++++++++++++++--------
+ 1 file changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/fs/super.c b/fs/super.c
+index 006ad99ed990d..ce582191b7b4b 100644
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -1114,23 +1114,34 @@ int reconfigure_super(struct fs_context *fc)
+ 
+ static void do_emergency_remount_callback(struct super_block *sb, void *unused)
+ {
++	struct fs_context *fc = NULL;
++
++	if (!super_lock_excl(sb))
++		return;
++
++	/* Make sure no reference put under s_umount is the last one. */
++	atomic_inc(&sb->s_active);
+ 	if (sb->s_bdev && !sb_rdonly(sb)) {
+-		struct fs_context *fc;
+-
+ 		fc = fs_context_for_reconfigure(sb->s_root,
+ 					SB_RDONLY | SB_FORCE, SB_RDONLY);
+-		if (!IS_ERR(fc)) {
+-			if (parse_monolithic_mount_data(fc, NULL) == 0)
+-				(void)reconfigure_super(fc);
+-			put_fs_context(fc);
+-		}
++		if (!IS_ERR(fc) && parse_monolithic_mount_data(fc, NULL) == 0)
++			(void)reconfigure_super(fc);
+ 	}
++	super_unlock_excl(sb);
++
++	/*
++	 * Our active reference may be the last one by now, so only drop it
++	 * after s_umount has been released.
++	 */
++	if (!IS_ERR_OR_NULL(fc))
++		put_fs_context(fc);
++	deactivate_super(sb);
+ }
+ 
+ static void do_emergency_remount(struct work_struct *work)
+ {
+ 	__iterate_supers(do_emergency_remount_callback, NULL,
+-			 SUPER_ITER_EXCL | SUPER_ITER_REVERSE);
++			 SUPER_ITER_UNLOCKED | SUPER_ITER_REVERSE);
+ 	kfree(work);
+ 	printk("Emergency Remount complete\n");
+ }
+-- 
+2.47.3
+

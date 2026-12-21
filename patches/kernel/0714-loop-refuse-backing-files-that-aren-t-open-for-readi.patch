@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 16 Nov 2026 12:04:34 +0100
+Subject: [PATCH] loop: refuse backing files that aren't open for reading
+
+loop_configure() takes any file as long as it implements ->read_iter().
+Loop itself never checked whether the file was actually opened for
+reading. Buffered I/O went through vfs_iter_read() which refuses files
+without FMODE_READ. Direct I/O has called ->read_iter() of the backing
+file directly ever since loop grew support for it.
+
+Since commit f2fed441c69b ("loop: stop using vfs_iter_{read,write} for
+buffered I/O") buffered I/O calls ->read_iter() directly as well. That
+commit was about O_DIRECT handling and the FMODE_READ check went away
+as a side effect.
+
+So whoever can set up a loop device can read a file it was only allowed
+to open for writing. Open the file O_WRONLY, configure a loop device
+with it and read the contents through the loop device.
+
+Refuse backing files that aren't open for reading. Loop always reads
+from its backing file so a write-only backing file never made sense in
+the first place.
+
+Fixes: bc07c10a3603 ("block: loop: support DIO & AIO")
+Fixes: f2fed441c69b ("loop: stop using vfs_iter_{read,write} for buffered I/O")
+Cc: stable@vger.kernel.org
+Reviewed-by: Jan Kara <jack@suse.cz>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Reviewed-by: Alexander Mikhalitsyn <alex@amutable.com>
+Reviewed-by: Chris Down <chris@chrisdown.name>
+Link: https://patch.msgid.link/20261116-work-loop-pseudo-v3-1-8cbbea1cf34f@kernel.org
+Tested-by: Chris Down <chris@chrisdown.name>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 2cac7ac8ce17c13c735f07cd5365d43017d1674d)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/block/loop.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/block/loop.c b/drivers/block/loop.c
+index ac19aa0248b09..95cc53d23de5b 100644
+--- a/drivers/block/loop.c
++++ b/drivers/block/loop.c
+@@ -519,6 +519,9 @@ static void loop_assign_backing_file(struct loop_device *lo, struct file *file)
+ 
+ static int loop_check_backing_file(struct file *file)
+ {
++	if (!(file->f_mode & FMODE_READ))
++		return -EBADF;
++
+ 	if (!file->f_op->read_iter)
+ 		return -EINVAL;
+ 
+-- 
+2.47.3
+

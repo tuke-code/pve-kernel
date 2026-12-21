@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Drif Abdelmalek Mohamed Said <drifabdelmalekmohamedsaid@gmail.com>
+Date: Tue, 1 Dec 2026 20:48:42 +0100
+Subject: [PATCH] cachefiles: Fix missing freeze protection on namespace
+ operations
+
+cachefiles only takes freeze protection around its xattr updates since
+80887f316729 ("cachefiles: Fix non-taking of sb_writers around
+set/removexattr").  The namespace operations on the cache filesystem
+still don't take it, so cachefiles can modify a frozen cache filesystem;
+on ext4 this trips the WARN_ON() in ext4_journal_check_start().
+
+Fix this by taking mnt_want_write(cache->mnt) around every namespace
+operation.  To match the freeze protection ordering, it must be taken
+before the parent's inode lock is acquired and dropped after that lock
+is released.
+
+The mkdir, tmpfile and link operations in cachefiles_get_directory(),
+cachefiles_create_tmpfile() and cachefiles_commit_tmpfile() are
+straightforward: they take the parent's inode lock themselves, so the
+write protection can be taken and dropped locally around the operation.
+
+cachefiles_unlink() (vfs_unlink()) and cachefiles_bury_object()
+(vfs_rename()) are not straightforward: both are entered with the parent
+directory already locked by their callers, so neither can take
+mnt_want_write() itself without violating the lock ordering.  Take it in
+their callers before the parent is locked instead:
+cachefiles_delete_object(), cachefiles_look_up_object(),
+cachefiles_cull(), cachefiles_acquire_volume() and
+cachefiles_invalidate_cookie().  cachefiles_commit_tmpfile() already
+holds it when it calls cachefiles_unlink().
+
+Fixes: 32759f7d7af5 ("cachefiles: Implement a function to get/create a directory in the cache")
+Fixes: 07a90e97400c ("cachefiles: Implement culling daemon commands")
+Fixes: 1f08c925e7a3 ("cachefiles: Implement backing file wrangling")
+Cc: stable@vger.kernel.org
+Signed-off-by: Drif Abdelmalek Mohamed Said <drifabdelmalekmohamedsaid@gmail.com>
+Link: https://patch.msgid.link/20261201194842.10572-1-drifabdelmalekmohamedsaid@gmail.com
+Reported-by: Christian Brauner (Amutable) <brauner@kernel.org>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 2ff314a784daed2e44223defc5072de98e847809)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/cachefiles/interface.c | 13 ++++---
+ fs/cachefiles/namei.c     | 73 ++++++++++++++++++++++++++++++---------
+ fs/cachefiles/volume.c    |  5 +++
+ 3 files changed, 69 insertions(+), 22 deletions(-)
+
+diff --git a/fs/cachefiles/interface.c b/fs/cachefiles/interface.c
+index a08250d244ea2..a832bf0d23e9c 100644
+--- a/fs/cachefiles/interface.c
++++ b/fs/cachefiles/interface.c
+@@ -431,11 +431,14 @@ static bool cachefiles_invalidate_cookie(struct fscache_cookie *cookie)
+ 			struct dentry *fan = volume->fanout[(u8)cookie->key_hash];
+ 			struct dentry *obj;
+ 
+-			obj = start_removing_dentry(fan, old_file->f_path.dentry);
+-			if (!IS_ERR(obj))
+-				cachefiles_bury_object(volume->cache, object,
+-						       fan, obj,
+-						       FSCACHE_OBJECT_INVALIDATED);
++			if (mnt_want_write(volume->cache->mnt) == 0) {
++				obj = start_removing_dentry(fan, old_file->f_path.dentry);
++				if (!IS_ERR(obj))
++					cachefiles_bury_object(volume->cache, object,
++							       fan, obj,
++							       FSCACHE_OBJECT_INVALIDATED);
++				mnt_drop_write(volume->cache->mnt);
++			}
+ 		}
+ 		fput(old_file);
+ 	}
+diff --git a/fs/cachefiles/namei.c b/fs/cachefiles/namei.c
+index 81a6e40ac5da9..be238100570ae 100644
+--- a/fs/cachefiles/namei.c
++++ b/fs/cachefiles/namei.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/fs.h>
+ #include <linux/namei.h>
++#include <linux/mount.h>
+ #include "internal.h"
+ 
+ /*
+@@ -97,8 +98,12 @@ struct dentry *cachefiles_get_directory(struct cachefiles_cache *cache,
+ retry:
+ 	ret = cachefiles_inject_read_error();
+ 	if (ret == 0)
++		ret = mnt_want_write(cache->mnt);
++	if (ret == 0) {
+ 		subdir = start_creating(&nop_mnt_idmap, dir, &QSTR(dirname));
+-	else
++		if (IS_ERR(subdir))
++			mnt_drop_write(cache->mnt);
++	} else
+ 		subdir = ERR_PTR(ret);
+ 	trace_cachefiles_lookup(NULL, dir, subdir);
+ 	if (IS_ERR(subdir)) {
+@@ -145,6 +150,7 @@ struct dentry *cachefiles_get_directory(struct cachefiles_cache *cache,
+ 
+ 		if (unlikely(d_unhashed(subdir) || d_is_negative(subdir))) {
+ 			end_creating(subdir);
++			mnt_drop_write(cache->mnt);
+ 			goto retry;
+ 		}
+ 		ASSERT(d_backing_inode(subdir));
+@@ -166,6 +172,7 @@ struct dentry *cachefiles_get_directory(struct cachefiles_cache *cache,
+ 	}
+ 
+ 	inode_unlock(d_inode(subdir));
++	mnt_drop_write(cache->mnt);
+ 
+ 	/* we need to make sure the subdir is a directory */
+ 	ASSERT(d_backing_inode(subdir));
+@@ -195,11 +202,13 @@ struct dentry *cachefiles_get_directory(struct cachefiles_cache *cache,
+ 
+ mark_error:
+ 	inode_unlock(d_inode(subdir));
++	mnt_drop_write(cache->mnt);
+ 	dput(subdir);
+ 	return ERR_PTR(-EBUSY);
+ 
+ mkdir_error:
+ 	end_creating(subdir);
++	mnt_drop_write(cache->mnt);
+ 	pr_err("mkdir %s failed with error %d\n", dirname, ret);
+ 	return ERR_PTR(ret);
+ 
+@@ -421,13 +430,16 @@ int cachefiles_delete_object(struct cachefiles_object *object,
+ 	int ret;
+ 
+ 	_enter(",OBJ%x{%pD}", object->debug_id, object->file);
+-
++	ret = mnt_want_write(volume->cache->mnt);
++	if (ret)
++		return ret;
+ 	dentry = start_removing_dentry(fan, dentry);
+ 	if (IS_ERR(dentry))
+ 		ret = PTR_ERR(dentry);
+ 	else
+ 		ret = cachefiles_unlink(volume->cache, object, fan, dentry, why);
+ 	end_removing(dentry);
++	mnt_drop_write(volume->cache->mnt);
+ 	return ret;
+ }
+ 
+@@ -451,11 +463,15 @@ struct file *cachefiles_create_tmpfile(struct cachefiles_object *object)
+ 
+ 	ret = cachefiles_inject_write_error();
+ 	if (ret == 0) {
+-		file = kernel_tmpfile_open(&nop_mnt_idmap, &parentpath,
+-					   S_IFREG | 0600,
+-					   O_RDWR | O_LARGEFILE | O_DIRECT,
+-					   cache->cache_cred);
+-		ret = PTR_ERR_OR_ZERO(file);
++		ret = mnt_want_write(cache->mnt);
++		if (ret == 0) {
++			file = kernel_tmpfile_open(&nop_mnt_idmap, &parentpath,
++						S_IFREG | 0600,
++						O_RDWR | O_LARGEFILE | O_DIRECT,
++						cache->cache_cred);
++			mnt_drop_write(cache->mnt);
++			ret = PTR_ERR_OR_ZERO(file);
++		}
+ 	}
+ 	if (ret) {
+ 		trace_cachefiles_vfs_error(object, d_inode(fan), ret,
+@@ -639,13 +655,18 @@ bool cachefiles_look_up_object(struct cachefiles_object *object)
+ 
+ 	if (!d_is_reg(dentry)) {
+ 		pr_err("%pd is not a file\n", dentry);
+-		struct dentry *de = start_removing_dentry(fan, dentry);
+-		if (IS_ERR(de))
+-			ret = PTR_ERR(de);
+-		else
+-			ret = cachefiles_bury_object(volume->cache, object,
+-						     fan, de,
+-						     FSCACHE_OBJECT_IS_WEIRD);
++		ret = mnt_want_write(volume->cache->mnt);
++		if (ret == 0) {
++			struct dentry *de = start_removing_dentry(fan, dentry);
++
++			if (IS_ERR(de))
++				ret = PTR_ERR(de);
++			else
++				ret = cachefiles_bury_object(volume->cache, object,
++							     fan, de,
++							     FSCACHE_OBJECT_IS_WEIRD);
++			mnt_drop_write(volume->cache->mnt);
++		}
+ 		dput(dentry);
+ 		if (ret < 0)
+ 			return false;
+@@ -680,8 +701,12 @@ bool cachefiles_commit_tmpfile(struct cachefiles_cache *cache,
+ 
+ 	ret = cachefiles_inject_read_error();
+ 	if (ret == 0)
++		ret = mnt_want_write(cache->mnt);
++	if (ret == 0) {
+ 		dentry = start_creating(&nop_mnt_idmap, fan, &QSTR(object->d_name));
+-	else
++		if (IS_ERR(dentry))
++			mnt_drop_write(cache->mnt);
++	} else
+ 		dentry = ERR_PTR(ret);
+ 	if (IS_ERR(dentry)) {
+ 		trace_cachefiles_vfs_error(object, d_inode(fan), PTR_ERR(dentry),
+@@ -701,12 +726,17 @@ bool cachefiles_commit_tmpfile(struct cachefiles_cache *cache,
+ 			goto out_end;
+ 
+ 		end_creating(dentry);
++		mnt_drop_write(cache->mnt);
+ 
+ 		ret = cachefiles_inject_read_error();
+ 		if (ret == 0)
++			ret = mnt_want_write(cache->mnt);
++		if (ret == 0) {
+ 			dentry = start_creating(&nop_mnt_idmap, fan,
+ 						&QSTR(object->d_name));
+-		else
++			if (IS_ERR(dentry))
++				mnt_drop_write(cache->mnt);
++		} else
+ 			dentry = ERR_PTR(ret);
+ 		if (IS_ERR(dentry)) {
+ 			trace_cachefiles_vfs_error(object, d_inode(fan), PTR_ERR(dentry),
+@@ -735,6 +765,7 @@ bool cachefiles_commit_tmpfile(struct cachefiles_cache *cache,
+ 
+ out_end:
+ 	end_creating(dentry);
++	mnt_drop_write(cache->mnt);
+ out:
+ 	_leave(" = %u", success);
+ 	return success;
+@@ -792,9 +823,15 @@ int cachefiles_cull(struct cachefiles_cache *cache, struct dentry *dir,
+ 
+ 	_enter(",%pd/,%s", dir, filename);
+ 
++	ret = mnt_want_write(cache->mnt);
++	if (ret)
++		return ret;
++
+ 	victim = cachefiles_lookup_for_cull(cache, dir, filename);
+-	if (IS_ERR(victim))
++	if (IS_ERR(victim)) {
++		mnt_drop_write(cache->mnt);
+ 		return PTR_ERR(victim);
++	}
+ 
+ 	/* check to see if someone is using this object */
+ 	inode = d_inode(victim);
+@@ -822,12 +859,14 @@ int cachefiles_cull(struct cachefiles_cache *cache, struct dentry *dir,
+ 		goto error;
+ 
+ 	fscache_count_culled();
++	mnt_drop_write(cache->mnt);
+ 	_leave(" = 0");
+ 	return 0;
+ 
+ error_unlock:
+ 	end_removing(victim);
+ error:
++	mnt_drop_write(cache->mnt);
+ 	if (ret == -ENOENT)
+ 		return -ESTALE; /* Probably got retired by the netfs */
+ 
+diff --git a/fs/cachefiles/volume.c b/fs/cachefiles/volume.c
+index 6c0da61362eed..c5f514135b57e 100644
+--- a/fs/cachefiles/volume.c
++++ b/fs/cachefiles/volume.c
+@@ -8,6 +8,7 @@
+ #include <linux/fs.h>
+ #include <linux/slab.h>
+ #include <linux/namei.h>
++#include <linux/mount.h>
+ #include "internal.h"
+ #include <trace/events/fscache.h>
+ 
+@@ -59,11 +60,15 @@ void cachefiles_acquire_volume(struct fscache_volume *vcookie)
+ 		if (ret < 0) {
+ 			if (ret != -ESTALE)
+ 				goto error_dir;
++			ret = mnt_want_write(cache->mnt);
++			if (ret)
++				goto error_dir;
+ 			vdentry = start_removing_dentry(cache->store, vdentry);
+ 			if (!IS_ERR(vdentry))
+ 				cachefiles_bury_object(cache, NULL, cache->store,
+ 						       vdentry,
+ 						       FSCACHE_VOLUME_IS_WEIRD);
++			mnt_drop_write(cache->mnt);
+ 			cachefiles_put_directory(volume->dentry);
+ 			cond_resched();
+ 			goto retry;
+-- 
+2.47.3
+

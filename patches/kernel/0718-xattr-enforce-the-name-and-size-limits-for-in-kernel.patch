@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amir Goldstein <amir73il@gmail.com>
+Date: Wed, 25 Nov 2026 06:59:00 +0100
+Subject: [PATCH] xattr: enforce the name and size limits for in-kernel callers
+
+The xattr system calls refuse an empty name, a name longer than
+XATTR_NAME_MAX and a value larger than XATTR_SIZE_MAX, but the VFS
+helpers do not. An in-kernel caller may pass a name or a size that it
+got from another filesystem, such as overlayfs copy up from a lower
+layer.
+
+Check these limits before calling the xattr handler of the filesystem,
+and fail with the errors that the system calls return for them.
+
+Cc: stable@vger.kernel.org
+Reviewed-by: Alexander Mikhalitsyn <alex@amutable.com>
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Amir Goldstein <amir73il@gmail.com>
+Link: https://patch.msgid.link/20261125055900.2077059-1-amir73il@gmail.com
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Reviewed-by: Carlos Maiolino <cmaiolino@redhat.com>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 7fc0ca625a79df60f1ee4d9330c5741418d3da9a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/xattr.c | 38 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/fs/xattr.c b/fs/xattr.c
+index cbcccf00c6f18..d3da564dd7a07 100644
+--- a/fs/xattr.c
++++ b/fs/xattr.c
+@@ -155,6 +155,21 @@ xattr_permission(struct mnt_idmap *idmap, struct inode *inode,
+ 	return inode_permission(idmap, inode, mask);
+ }
+ 
++/*
++ * The xattr system calls refuse an empty name, a name above XATTR_NAME_MAX
++ * and a value above XATTR_SIZE_MAX, but an in-kernel caller may pass a name or
++ * a size that it got from another filesystem, such as the lower layer of
++ * overlayfs.
++ */
++static int xattr_check_name_len(const char *name)
++{
++	size_t len = strnlen(name, XATTR_NAME_MAX + 1);
++
++	if (!len || len > XATTR_NAME_MAX)
++		return -ERANGE;
++	return 0;
++}
++
+ /*
+  * Look for any handler that deals with the specified namespace.
+  */
+@@ -186,10 +201,17 @@ __vfs_setxattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	       size_t size, int flags)
+ {
+ 	const struct xattr_handler *handler;
++	int error;
+ 
+ 	if (is_posix_acl_xattr(name))
+ 		return -EOPNOTSUPP;
+ 
++	error = xattr_check_name_len(name);
++	if (error)
++		return error;
++	if (size > XATTR_SIZE_MAX)
++		return -E2BIG;
++
+ 	handler = xattr_resolve_name(inode, &name);
+ 	if (IS_ERR(handler))
+ 		return PTR_ERR(handler);
+@@ -385,6 +407,10 @@ vfs_getxattr_alloc(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	if (error)
+ 		return error;
+ 
++	error = xattr_check_name_len(name);
++	if (error)
++		return error;
++
+ 	handler = xattr_resolve_name(inode, &name);
+ 	if (IS_ERR(handler))
+ 		return PTR_ERR(handler);
+@@ -393,6 +419,8 @@ vfs_getxattr_alloc(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	error = handler->get(handler, dentry, inode, name, NULL, 0);
+ 	if (error < 0)
+ 		return error;
++	if (error > XATTR_SIZE_MAX)
++		return -E2BIG;
+ 
+ 	if (!value || (error > xattr_size)) {
+ 		value = krealloc(*xattr_value, error + 1, flags);
+@@ -411,16 +439,24 @@ __vfs_getxattr(struct dentry *dentry, struct inode *inode, const char *name,
+ 	       void *value, size_t size)
+ {
+ 	const struct xattr_handler *handler;
++	ssize_t ret;
+ 
+ 	if (is_posix_acl_xattr(name))
+ 		return -EOPNOTSUPP;
+ 
++	ret = xattr_check_name_len(name);
++	if (ret)
++		return ret;
++
+ 	handler = xattr_resolve_name(inode, &name);
+ 	if (IS_ERR(handler))
+ 		return PTR_ERR(handler);
+ 	if (!handler->get)
+ 		return -EOPNOTSUPP;
+-	return handler->get(handler, dentry, inode, name, value, size);
++	ret = handler->get(handler, dentry, inode, name, value, size);
++	if (ret > XATTR_SIZE_MAX)
++		return -E2BIG;
++	return ret;
+ }
+ EXPORT_SYMBOL(__vfs_getxattr);
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 16 Nov 2026 12:03:43 +0100
+Subject: [PATCH] fs: add file_write guard
+
+Add a guard for file_start_write() and file_end_write().
+
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261116-work-fs-frozen_writes-v2-3-ecc4a2aac40e@kernel.org
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 5479d364003ff3c4ed868799131529f35e65a0fb)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ include/linux/fs.h | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 0e6703de138c3..be9f1d547e890 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -2753,6 +2753,11 @@ static inline void file_end_write(struct file *file)
+ 	sb_end_write(file_inode(file)->i_sb);
+ }
+ 
++DEFINE_GUARD(file_write,
++	     struct file *,
++	     file_start_write(_T),
++	     file_end_write(_T))
++
+ /**
+  * kiocb_start_write - get write access to a superblock for async file io
+  * @iocb: the io context we want to submit the write with
+-- 
+2.47.3
+

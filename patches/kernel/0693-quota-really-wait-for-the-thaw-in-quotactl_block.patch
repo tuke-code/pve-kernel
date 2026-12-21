@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sun, 11 Oct 2026 17:56:03 +0200
+Subject: [PATCH] quota: really wait for the thaw in quotactl_block()
+
+quotactl_block() makes commands that modify quota wait for a frozen
+superblock to be thawed. Since 576215cffdef ("fs: Drop wait_unfrozen
+wait queue") it does that by taking and dropping s_writers via
+sb_start_write() and sb_end_write() and retrying until the superblock
+isn't frozen anymore.
+
+But freeze_super() doesn't take s_writers for a read-only superblock. So
+sb_start_write() never waits and quotactl_block() spins until the
+superblock is thawed. The loop doesn't check for fatal signals and the
+permission checks only happen after quotactl_block() returned. So any
+user that can resolve the device node of a frozen read-only filesystem
+can make a task burn a cpu without being killable until someone thaws
+the filesystem.
+
+Wait for the thaw with wait_var_event_killable() on s_writers.frozen
+instead. freeze_super() and thaw_super() already wake waiters on it for
+wait_for_partially_frozen(). That waiter only ever waits for the
+superblock to leave SB_FREEZE_WRITE and gets away without a barrier
+between the store to s_writers.frozen and wake_up_var() because
+percpu_down_write() executes a full barrier after the store that moves
+it out of SB_FREEZE_WRITE. That doesn't cover a waiter for SB_UNFROZEN.
+So add the barrier wake_up_var() requires to all of these wakeups.
+
+The cond_resched() that 77449e453dfc ("quota: fix livelock between
+quotactl and freeze_super") added to the loop goes away with the
+spinning. As a side-effect waiting for a read-write superblock is
+killable now as well.
+
+Fixes: 576215cffdef ("fs: Drop wait_unfrozen wait queue")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261011-work-super-fixes-core-v1-3-c727176c5b53@kernel.org
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit e4344c5966aec8c28081a4f5af312999c37f8892)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/quota/quota.c | 12 ++++++++----
+ fs/super.c       | 19 +++++++++++++------
+ 2 files changed, 21 insertions(+), 10 deletions(-)
+
+diff --git a/fs/quota/quota.c b/fs/quota/quota.c
+index 33bacd7075800..d55ef08de833e 100644
+--- a/fs/quota/quota.c
++++ b/fs/quota/quota.c
+@@ -894,11 +894,15 @@ static struct super_block *quotactl_block(const char __user *special, int cmd)
+ 			up_write(&sb->s_umount);
+ 		else
+ 			up_read(&sb->s_umount);
+-		/* Wait for sb to unfreeze */
+-		sb_start_write(sb);
+-		sb_end_write(sb);
++		/*
++		 * Wait for sb to unfreeze. A read-only superblock is frozen
++		 * without taking s_writers so sb_start_write() won't wait.
++		 */
++		error = wait_var_event_killable(&sb->s_writers.frozen,
++				READ_ONCE(sb->s_writers.frozen) == SB_UNFROZEN);
+ 		put_super(sb);
+-		cond_resched();
++		if (error)
++			return ERR_PTR(error);
+ 		goto retry;
+ 	}
+ 	return sb;
+diff --git a/fs/super.c b/fs/super.c
+index cbc9f86274a01..8ccb650ae3558 100644
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -1900,6 +1900,13 @@ static void sb_freeze_unlock(struct super_block *sb, int level)
+ 		percpu_up_write(sb->s_writers.rw_sem + level);
+ }
+ 
++static inline void sb_freeze_wake(struct super_block *sb)
++{
++	/* wake_up_var() needs a full barrier after storing s_writers.frozen. */
++	smp_mb();
++	wake_up_var(&sb->s_writers.frozen);
++}
++
+ static int wait_for_partially_frozen(struct super_block *sb)
+ {
+ 	int ret = 0;
+@@ -2125,7 +2132,7 @@ int freeze_super(struct super_block *sb, enum freeze_holder who, const void *fre
+ 		WARN_ON_ONCE(freeze_inc(sb, who) > 1);
+ 		sb->s_writers.freeze_owner = freeze_owner;
+ 		sb->s_writers.frozen = SB_FREEZE_COMPLETE;
+-		wake_up_var(&sb->s_writers.frozen);
++		sb_freeze_wake(sb);
+ 		super_unlock_excl(sb);
+ 		return 0;
+ 	}
+@@ -2145,7 +2152,7 @@ int freeze_super(struct super_block *sb, enum freeze_holder who, const void *fre
+ 	if (ret) {
+ 		sb->s_writers.frozen = SB_UNFROZEN;
+ 		sb_freeze_unlock(sb, SB_FREEZE_PAGEFAULT);
+-		wake_up_var(&sb->s_writers.frozen);
++		sb_freeze_wake(sb);
+ 		deactivate_locked_super(sb);
+ 		return ret;
+ 	}
+@@ -2161,7 +2168,7 @@ int freeze_super(struct super_block *sb, enum freeze_holder who, const void *fre
+ 				"VFS:Filesystem freeze failed\n");
+ 			sb->s_writers.frozen = SB_UNFROZEN;
+ 			sb_freeze_unlock(sb, SB_FREEZE_FS);
+-			wake_up_var(&sb->s_writers.frozen);
++			sb_freeze_wake(sb);
+ 			deactivate_locked_super(sb);
+ 			return ret;
+ 		}
+@@ -2173,7 +2180,7 @@ int freeze_super(struct super_block *sb, enum freeze_holder who, const void *fre
+ 	WARN_ON_ONCE(freeze_inc(sb, who) > 1);
+ 	sb->s_writers.freeze_owner = freeze_owner;
+ 	sb->s_writers.frozen = SB_FREEZE_COMPLETE;
+-	wake_up_var(&sb->s_writers.frozen);
++	sb_freeze_wake(sb);
+ 	lockdep_sb_freeze_release(sb);
+ 	super_unlock_excl(sb);
+ 	return 0;
+@@ -2210,7 +2217,7 @@ static int thaw_super_locked(struct super_block *sb, enum freeze_holder who,
+ 	if (sb_rdonly(sb)) {
+ 		sb->s_writers.frozen = SB_UNFROZEN;
+ 		sb->s_writers.freeze_owner = NULL;
+-		wake_up_var(&sb->s_writers.frozen);
++		sb_freeze_wake(sb);
+ 		goto out_deactivate;
+ 	}
+ 
+@@ -2228,7 +2235,7 @@ static int thaw_super_locked(struct super_block *sb, enum freeze_holder who,
+ 
+ 	sb->s_writers.frozen = SB_UNFROZEN;
+ 	sb->s_writers.freeze_owner = NULL;
+-	wake_up_var(&sb->s_writers.frozen);
++	sb_freeze_wake(sb);
+ 	sb_freeze_unlock(sb, SB_FREEZE_FS);
+ out_deactivate:
+ 	deactivate_locked_super(sb);
+-- 
+2.47.3
+

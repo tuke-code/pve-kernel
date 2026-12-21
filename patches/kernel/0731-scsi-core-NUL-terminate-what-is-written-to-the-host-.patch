@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sun, 1 Nov 2026 11:29:08 +0100
+Subject: [PATCH] scsi: core: NUL-terminate what is written to the host proc
+ files
+
+proc_scsi_host_write() copies what is written into a page and hands it
+to ->write_info() without terminating it. ppa and imm parse it with
+strncmp() and simple_strtoul(), which read on past what was written into
+whatever the page held before. Copy it with memdup_user_nul() instead,
+which sizes the buffer by what was written and terminates it.
+
+Terminating the copy in the page would have worked as well, since a
+write is at most PROC_BLOCK_SIZE bytes, but only because that happens to
+be smaller than PAGE_SIZE, as Linus pointed out (cf. [1]).
+
+[1]: https://lore.kernel.org/all/CAHk-=wgLpWDjmcNWphCMkKXKwuZsa8KWRPvJ4j=C_ktCL4gBzg@mail.gmail.com
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261104-work-procfs-bugfixes-v2-26-021c84d852e0@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit c1e143720d1d8fdca124b1a277cdf609aaf92ade)
+[TL: adapt from 7.0 __get_free_page()/free_page() and include
+ linux/slab.h for kfree()]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/scsi/scsi_proc.c | 19 ++++++++-----------
+ 1 file changed, 8 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/scsi/scsi_proc.c b/drivers/scsi/scsi_proc.c
+index 1799dcae775c0..e46502e503f67 100644
+--- a/drivers/scsi/scsi_proc.c
++++ b/drivers/scsi/scsi_proc.c
+@@ -27,6 +27,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/mutex.h>
+ #include <linux/gfp.h>
++#include <linux/slab.h>
+ #include <linux/uaccess.h>
+ 
+ #include <scsi/scsi.h>
+@@ -65,24 +66,20 @@ static ssize_t proc_scsi_host_write(struct file *file, const char __user *buf,
+                            size_t count, loff_t *ppos)
+ {
+ 	struct Scsi_Host *shost = pde_data(file_inode(file));
+-	ssize_t ret = -ENOMEM;
++	ssize_t ret;
+ 	char *page;
+-    
++
+ 	if (count > PROC_BLOCK_SIZE)
+ 		return -EOVERFLOW;
+ 
+ 	if (!shost->hostt->write_info)
+ 		return -EINVAL;
+ 
+-	page = (char *)__get_free_page(GFP_KERNEL);
+-	if (page) {
+-		ret = -EFAULT;
+-		if (copy_from_user(page, buf, count))
+-			goto out;
+-		ret = shost->hostt->write_info(shost, page, count);
+-	}
+-out:
+-	free_page((unsigned long)page);
++	page = memdup_user_nul(buf, count);
++	if (IS_ERR(page))
++		return PTR_ERR(page);
++	ret = shost->hostt->write_info(shost, page, count);
++	kfree(page);
+ 	return ret;
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hengyu Liang <hengyul@cs.unc.edu>
+Date: Thu, 29 Oct 2026 22:57:30 -0400
+Subject: [PATCH] ext4: do not report inline conversion allocation failures as
+ fs errors
+
+When truncate grows an inline-data file beyond its inline capacity,
+ext4_setattr() first calls ext4_convert_inline_data(). If the conversion
+fails, it jumps to err_out and passes the error to ext4_std_error().
+
+Allocating the first block can fail with -ENOSPC or -EDQUOT on a healthy
+filesystem. Reporting these as filesystem errors records an error in the
+superblock and, with errors=remount-ro, aborts the journal and rejects
+subsequent writes with -EROFS.
+
+For example, create a filesystem with inline_data,quota and mount it with
+usrquota,errors=remount-ro. Create a small inline file owned by a user with
+a 1 MiB block quota, then let that user fill the quota in a second file.
+Growing the inline file with ftruncate() returns EDQUOT, after which even
+root can no longer create a file.
+
+Return conversion errors directly, as other callers of
+ext4_convert_inline_data() do. The conversion helper handles its own
+cleanup, and lower layers report metadata and journal errors.
+
+Fixes: ed9356a30e59 ("ext4: convert inline data to extents when truncate exceeds inline size")
+Cc: stable@vger.kernel.org
+Signed-off-by: Hengyu Liang <hengyul@cs.unc.edu>
+Link: https://patch.msgid.link/20261030025730.3965245-1-hengyul@cs.unc.edu
+Signed-off-by: Theodore Ts'o <tytso@mit.edu>
+Cc: stable@kernel.org
+(cherry picked from commit bbae5e26222e901ca412927ef8b4662e6586171a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/ext4/inode.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/ext4/inode.c b/fs/ext4/inode.c
+index be8a186d36387..a12d3d52c6c7a 100644
+--- a/fs/ext4/inode.c
++++ b/fs/ext4/inode.c
+@@ -5957,7 +5957,7 @@ int ext4_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		    attr->ia_size > EXT4_I(inode)->i_inline_size) {
+ 			error = ext4_convert_inline_data(inode);
+ 			if (error)
+-				goto err_out;
++				return error;
+ 		}
+ 
+ 		if (shrink) {
+-- 
+2.47.3
+

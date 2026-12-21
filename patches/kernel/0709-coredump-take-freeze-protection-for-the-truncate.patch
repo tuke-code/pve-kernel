@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 16 Nov 2026 12:03:51 +0100
+Subject: [PATCH] coredump: take freeze protection for the truncate
+
+coredump_file() truncates the core file after filp_open() returned.
+The open took freeze protection for the create but dropped it again
+before returning and coredump_write() only takes it for the dump
+itself. So a freeze that lands in between lets the truncate modify a
+frozen filesystem.
+
+Take freeze protection around the truncate like do_ftruncate() does.
+
+Fixes: 14da9200140f ("fs: Protect write paths by sb_start_write - sb_end_write")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261116-work-fs-frozen_writes-v2-11-ecc4a2aac40e@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 46cb1ca1124f63a08b89007520e0e59f7ac33ab1)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/coredump.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/fs/coredump.c b/fs/coredump.c
+index c02666a183169..89c03d59c776b 100644
+--- a/fs/coredump.c
++++ b/fs/coredump.c
+@@ -962,8 +962,10 @@ static bool coredump_file(struct core_name *cn, struct coredump_params *cprm,
+ 	}
+ 	if (!(file->f_mode & FMODE_CAN_WRITE))
+ 		return false;
+-	if (do_truncate(idmap, file->f_path.dentry, 0, 0, file))
+-		return false;
++	scoped_guard(super_write, inode->i_sb) {
++		if (do_truncate(idmap, file->f_path.dentry, 0, 0, file))
++			return false;
++	}
+ 
+ 	cprm->file = no_free_ptr(file);
+ 	return true;
+-- 
+2.47.3
+

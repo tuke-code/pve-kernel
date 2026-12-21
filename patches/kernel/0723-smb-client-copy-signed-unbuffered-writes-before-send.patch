@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paulo Alcantara <pc@manguebit.org>
+Date: Fri, 11 Dec 2026 20:29:30 -0300
+Subject: [PATCH] smb: client: copy signed unbuffered writes before sending
+ them
+
+An unbuffered write sends the caller's pages as they are.  When the
+request is signed, the payload is read once to compute the signature
+and again to send or compress it, so if the caller changes the buffer
+meanwhile, the data no longer matches the signature and the server
+rejects the write.  Writes through the pagecache aren't affected, as
+the folios are kept stable while they're written back.
+
+Copy the payload of each signed unbuffered write subrequest into a
+folio queue of its own, as done for encrypted requests, once credits
+have sized it, and free the copy as soon as the request has been sent.
+Allocate it with GFP_NOFS, as the subrequest holds credits that
+writeback may be waiting for.  Encrypted requests, which are copied
+anyway, RDMA transfers, which don't carry the data in the signed
+request, O_DIRECT and swap writes are left as they are.
+
+netfslib still pins the caller's pages for such a write, and allocates
+the array describing them, as it can't tell that the filesystem is going
+to copy them.
+
+Fixes: 3ee1a1fc3981 ("cifs: Cut over to using netfslib")
+Cc: stable@vger.kernel.org
+Reviewed-by: David Howells <dhowells@redhat.com>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+Link: https://patch.msgid.link/20261213161520.1603884-7-pc@manguebit.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit f909beb812da72e6e05363457e2491ab3749287b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/smb/client/cifsglob.h  |  4 +++-
+ fs/smb/client/cifsproto.h |  2 ++
+ fs/smb/client/cifssmb.c   |  6 ++++++
+ fs/smb/client/file.c      | 42 +++++++++++++++++++++++++++++++++++++++
+ fs/smb/client/smb2ops.c   |  4 ++--
+ fs/smb/client/smb2pdu.c   |  7 +++++++
+ 6 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/fs/smb/client/cifsglob.h b/fs/smb/client/cifsglob.h
+index bedb220381252..cf56d25762354 100644
+--- a/fs/smb/client/cifsglob.h
++++ b/fs/smb/client/cifsglob.h
+@@ -292,7 +292,7 @@ struct smb_rqst {
+ 	struct kvec	*rq_iov;	/* array of kvecs */
+ 	unsigned int	rq_nvec;	/* number of kvecs in array */
+ 	struct iov_iter	rq_iter;	/* Data iterator */
+-	struct folio_queue *rq_buffer;	/* Buffer for encryption */
++	struct folio_queue *rq_buffer;	/* Buffer for encryption or signing */
+ };
+ 
+ struct mid_q_entry;
+@@ -1327,6 +1327,8 @@ struct tcon_link {
+ 
+ struct tcon_link *cifs_sb_tlink(struct cifs_sb_info *cifs_sb);
+ void smb3_free_compound_rqst(int num_rqst, struct smb_rqst *rqst);
++bool cifs_copy_iter_to_folioq(struct iov_iter *iter, size_t size,
++			      struct folio_queue *buffer);
+ 
+ static inline struct cifs_tcon *
+ tlink_tcon(struct tcon_link *tlink)
+diff --git a/fs/smb/client/cifsproto.h b/fs/smb/client/cifsproto.h
+index 047e858c91d00..4ede8b1f5d83b 100644
+--- a/fs/smb/client/cifsproto.h
++++ b/fs/smb/client/cifsproto.h
+@@ -135,6 +135,8 @@ void smb2_add_credits_from_hdr(char *buffer, struct TCP_Server_Info *server);
+ bool backup_cred(struct cifs_sb_info *cifs_sb);
+ bool is_size_safe_to_change(struct cifsInodeInfo *cifsInode, __u64 end_of_file,
+ 			    bool from_readdir);
++int cifs_copy_write_data(struct cifs_io_subrequest *wdata,
++			 struct smb_rqst *rqst);
+ void cifs_write_subrequest_terminated(struct cifs_io_subrequest *wdata,
+ 				      ssize_t result);
+ bool cifs_io_stopped(struct cifs_io_subrequest *subreq);
+diff --git a/fs/smb/client/cifssmb.c b/fs/smb/client/cifssmb.c
+index 2b1f368a01724..4998763280ea0 100644
+--- a/fs/smb/client/cifssmb.c
++++ b/fs/smb/client/cifssmb.c
+@@ -2035,6 +2035,11 @@ cifs_async_writev(struct cifs_io_subrequest *wdata)
+ 	rqst.rq_iov = iov;
+ 	rqst.rq_nvec = 1;
+ 	rqst.rq_iter = wdata->subreq.io_iter;
++	if (tcon->ses->server->sign) {
++		rc = cifs_copy_write_data(wdata, &rqst);
++		if (rc)
++			goto async_writev_out;
++	}
+ 
+ 	cifs_dbg(FYI, "async write at %llu %zu bytes\n",
+ 		 wdata->subreq.start, wdata->subreq.len);
+@@ -2061,6 +2066,7 @@ cifs_async_writev(struct cifs_io_subrequest *wdata)
+ 		cifs_stats_inc(&tcon->stats.cifs_stats.num_writes);
+ 
+ async_writev_out:
++	netfs_free_folioq_buffer(rqst.rq_buffer);
+ 	cifs_small_buf_release(req);
+ out:
+ 	if (rc) {
+diff --git a/fs/smb/client/file.c b/fs/smb/client/file.c
+index b8fa36ba88899..4909db245f70b 100644
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@ -314,6 +314,48 @@ static void cifs_prepare_write(struct netfs_io_subrequest *subreq)
+ #endif
+ }
+ 
++/**
++ * cifs_copy_write_data - Copy the data of a signed unbuffered write
++ * @wdata: The write subrequest
++ * @rqst: The request to be sent
++ *
++ * The buffer of an unbuffered write may be changed by userspace while the
++ * request is being signed and sent, which would make the signature not match
++ * the data that went out and cause the server to reject the write.  Copy the
++ * data into a private buffer and repoint @rqst at it so that the signature
++ * and the payload are computed from the same bytes.
++ *
++ * This is done per subrequest, once its size has been fixed by the credits
++ * obtained for it, so only the amount being sent is held at any one time.
++ * The buffer is left in @rqst->rq_buffer for the caller to free once the
++ * request has been sent.  O_DIRECT and swap writes and empty subrequests are
++ * left alone.
++ *
++ * Return: 0 on success or if no copy is needed, -ENOMEM if the buffer cannot
++ * be allocated, or -EIO if the data cannot be copied.
++ */
++int cifs_copy_write_data(struct cifs_io_subrequest *wdata,
++			 struct smb_rqst *rqst)
++{
++	struct netfs_io_request *wreq = wdata->rreq;
++	size_t len = iov_iter_count(&rqst->rq_iter);
++	size_t size = 0;
++	int rc;
++
++	if (wreq->origin != NETFS_UNBUFFERED_WRITE ||
++	    IS_SWAPFILE(wreq->inode) || !len)
++		return 0;
++	rc = netfs_alloc_folioq_buffer(NULL, &rqst->rq_buffer, &size, len,
++				       GFP_NOFS);
++	if (rc < 0)
++		return rc;
++	if (!cifs_copy_iter_to_folioq(&rqst->rq_iter, len, rqst->rq_buffer))
++		return smb_EIO1(smb_eio_trace_tx_copy_iter_to_buf, len);
++	iov_iter_folio_queue(&rqst->rq_iter, ITER_SOURCE, rqst->rq_buffer, 0, 0,
++			     len);
++	return 0;
++}
++
+ /*
+  * Issue a subrequest to upload to the server.
+  */
+diff --git a/fs/smb/client/smb2ops.c b/fs/smb/client/smb2ops.c
+index 9a83c9a6c25c1..38481c39a30a2 100644
+--- a/fs/smb/client/smb2ops.c
++++ b/fs/smb/client/smb2ops.c
+@@ -4941,8 +4941,8 @@ crypt_message(struct TCP_Server_Info *server, int num_rqst,
+ /*
+  * Copy data from an iterator to the folios in a folio queue buffer.
+  */
+-static bool cifs_copy_iter_to_folioq(struct iov_iter *iter, size_t size,
+-				     struct folio_queue *buffer)
++bool cifs_copy_iter_to_folioq(struct iov_iter *iter, size_t size,
++			      struct folio_queue *buffer)
+ {
+ 	for (; buffer; buffer = buffer->next) {
+ 		for (int s = 0; s < folioq_count(buffer); s++) {
+diff --git a/fs/smb/client/smb2pdu.c b/fs/smb/client/smb2pdu.c
+index 3a20a7f1aba60..7edb6019ac7ec 100644
+--- a/fs/smb/client/smb2pdu.c
++++ b/fs/smb/client/smb2pdu.c
+@@ -5331,6 +5331,12 @@ smb2_async_writev(struct cifs_io_subrequest *wdata)
+ 	}
+ #endif
+ 
++	if (server->sign && !(flags & CIFS_TRANSFORM_REQ)) {
++		rc = cifs_copy_write_data(wdata, &rqst);
++		if (rc)
++			goto async_writev_out;
++	}
++
+ 	if (wdata->replay)
+ 		smb2_set_replay(server, &rqst);
+ 
+@@ -5376,6 +5382,7 @@ smb2_async_writev(struct cifs_io_subrequest *wdata)
+ 	}
+ 
+ async_writev_out:
++	netfs_free_folioq_buffer(rqst.rq_buffer);
+ 	cifs_small_buf_release(req);
+ out:
+ 	/* if the send error is retryable, let netfs know about it */
+-- 
+2.47.3
+

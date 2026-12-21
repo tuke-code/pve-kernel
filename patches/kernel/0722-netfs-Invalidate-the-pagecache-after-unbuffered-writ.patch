@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paulo Alcantara <pc@manguebit.org>
+Date: Thu, 10 Dec 2026 19:23:51 -0300
+Subject: [PATCH] netfs: Invalidate the pagecache after unbuffered writes too
+
+Only O_DIRECT writes discard the folios that mmap may have brought in
+over the range while the write was in flight.  An unbuffered write
+without O_DIRECT leaves them in place, and they keep showing the old
+data.
+
+Do it for every unbuffered write, and only when something was written,
+as the range is otherwise bogus.
+
+Fixes: 153a9961b551 ("netfs: Implement unbuffered/DIO write support")
+Cc: stable@vger.kernel.org
+Reviewed-by: David Howells <dhowells@redhat.com>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+Link: https://patch.msgid.link/20261213161520.1603884-6-pc@manguebit.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 0d63bea44f06f034965a42335ceb67b1579338c5)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/netfs/direct_write.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/fs/netfs/direct_write.c b/fs/netfs/direct_write.c
+index a205c1b2f4082..ed684636d33ff 100644
+--- a/fs/netfs/direct_write.c
++++ b/fs/netfs/direct_write.c
+@@ -24,8 +24,7 @@ static void netfs_unbuffered_write_done(struct netfs_io_request *wreq)
+ 	if (wreq->transferred)
+ 		netfs_update_i_size(ictx, &ictx->inode, wreq->start, wreq->transferred);
+ 
+-	if (wreq->origin == NETFS_DIO_WRITE &&
+-	    wreq->mapping->nrpages) {
++	if (wreq->transferred && wreq->mapping->nrpages) {
+ 		/* mmap may have got underfoot and we may now have folios
+ 		 * locally covering the region we just wrote.  Attempt to
+ 		 * discard the folios, but leave in place any modified locally.
+-- 
+2.47.3
+

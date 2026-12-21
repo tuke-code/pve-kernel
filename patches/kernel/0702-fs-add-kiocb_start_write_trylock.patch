@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 16 Nov 2026 12:03:41 +0100
+Subject: [PATCH] fs: add kiocb_start_write_trylock()
+
+kiocb_start_write() waits until a frozen filesystem is thawed. A
+nonblocking submission can't use it. io_uring open-codes the trylock
+variant for its IOCB_NOWAIT writes.
+
+Add kiocb_start_write_trylock() next to kiocb_start_write() and use it
+in io_uring. kiocb_write_iter() is going to need it as well.
+
+No functional changes.
+
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261116-work-fs-frozen_writes-v2-1-ecc4a2aac40e@kernel.org
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 0673d10204ce86b032724cbd149aa4bc6835dcbe)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ include/linux/fs.h | 22 ++++++++++++++++++++++
+ io_uring/rw.c      |  9 +--------
+ 2 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 41cef17d3af0a..477042488a8b8 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -2772,6 +2772,28 @@ static inline void kiocb_start_write(struct kiocb *iocb)
+ 	__sb_writers_release(inode->i_sb, SB_FREEZE_WRITE);
+ }
+ 
++/**
++ * kiocb_start_write_trylock - try to get write access to a superblock for
++ *			       async file io
++ * @iocb: the io context we want to submit the write with
++ *
++ * This is kiocb_start_write() for a submission that must not wait until a
++ * frozen filesystem is thawed. Should be matched with a call to
++ * kiocb_end_write() if it succeeds.
++ *
++ * Return: true if write access was acquired, false if it wasn't.
++ */
++static inline bool kiocb_start_write_trylock(struct kiocb *iocb)
++{
++	struct inode *inode = file_inode(iocb->ki_filp);
++
++	if (!sb_start_write_trylock(inode->i_sb))
++		return false;
++	/* Fool lockdep just like kiocb_start_write() does. */
++	__sb_writers_release(inode->i_sb, SB_FREEZE_WRITE);
++	return true;
++}
++
+ /**
+  * kiocb_end_write - drop write access to a superblock after async file io
+  * @iocb: the io context we sumbitted the write with
+diff --git a/io_uring/rw.c b/io_uring/rw.c
+index 8c37c695c4963..08c475d2f4c9b 100644
+--- a/io_uring/rw.c
++++ b/io_uring/rw.c
+@@ -1107,9 +1107,6 @@ int io_read_mshot(struct io_kiocb *req, unsigned int issue_flags)
+ 
+ static bool io_kiocb_start_write(struct io_kiocb *req, struct kiocb *kiocb)
+ {
+-	struct inode *inode;
+-	bool ret;
+-
+ 	if (!(req->flags & REQ_F_ISREG))
+ 		return true;
+ 	if (!(kiocb->ki_flags & IOCB_NOWAIT)) {
+@@ -1117,11 +1114,7 @@ static bool io_kiocb_start_write(struct io_kiocb *req, struct kiocb *kiocb)
+ 		return true;
+ 	}
+ 
+-	inode = file_inode(kiocb->ki_filp);
+-	ret = sb_start_write_trylock(inode->i_sb);
+-	if (ret)
+-		__sb_writers_release(inode->i_sb, SB_FREEZE_WRITE);
+-	return ret;
++	return kiocb_start_write_trylock(kiocb);
+ }
+ 
+ int io_write(struct io_kiocb *req, unsigned int issue_flags)
+-- 
+2.47.3
+

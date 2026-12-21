@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 16 Nov 2026 12:03:53 +0100
+Subject: [PATCH] bpf: fs/xattr: take freeze protection in the xattr kfuncs
+
+bpf_set_dentry_xattr() and bpf_remove_dentry_xattr() go through
+__vfs_setxattr() and __vfs_removexattr() which leave freeze protection
+to the caller. BPF LSM programs call them from sleepable hooks such as
+file_open where nobody holds it. So a program can modify a frozen
+filesystem.
+
+The hook may already hold freeze protection or locks a frozen
+filesystem would make us wait under. So don't wait for a thaw. Fail
+with -EBUSY if the filesystem is frozen.
+
+The _locked variants are only used from hooks that run inside setattr,
+setxattr, removexattr, unlink and rmdir. Their callers hold freeze
+protection already.
+
+Fixes: 56467292794b ("bpf: fs/xattr: Add BPF kfuncs to set and remove xattrs")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261116-work-fs-frozen_writes-v2-13-ecc4a2aac40e@kernel.org
+Acked-by: Andrii Nakryiko <andrii@kernel.org>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 60e35ecb59751fa2f7470fe167701a71288be468)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/bpf_fs_kfuncs.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/fs/bpf_fs_kfuncs.c b/fs/bpf_fs_kfuncs.c
+index 87c5191fa7c07..8a56f3c3e3444 100644
+--- a/fs/bpf_fs_kfuncs.c
++++ b/fs/bpf_fs_kfuncs.c
+@@ -292,9 +292,13 @@ __bpf_kfunc int bpf_set_dentry_xattr(struct dentry *dentry, const char *name__st
+ 	if (!inode)
+ 		return -EINVAL;
+ 
++	/* The hook may hold locks or freeze protection already. */
++	if (!sb_start_write_trylock(inode->i_sb))
++		return -EBUSY;
+ 	inode_lock(inode);
+ 	ret = bpf_set_dentry_xattr_locked(dentry, name__str, value_p, flags);
+ 	inode_unlock(inode);
++	sb_end_write(inode->i_sb);
+ 	return ret;
+ }
+ 
+@@ -320,9 +324,13 @@ __bpf_kfunc int bpf_remove_dentry_xattr(struct dentry *dentry, const char *name_
+ 	if (!inode)
+ 		return -EINVAL;
+ 
++	/* The hook may hold locks or freeze protection already. */
++	if (!sb_start_write_trylock(inode->i_sb))
++		return -EBUSY;
+ 	inode_lock(inode);
+ 	ret = bpf_remove_dentry_xattr_locked(dentry, name__str);
+ 	inode_unlock(inode);
++	sb_end_write(inode->i_sb);
+ 	return ret;
+ }
+ 
+-- 
+2.47.3
+

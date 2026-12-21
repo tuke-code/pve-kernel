@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ding Feng <dingf3ng@gmail.com>
+Date: Thu, 19 Nov 2026 11:10:25 +0800
+Subject: [PATCH] fs: ignore RLIMIT_FSIZE above LLONG_MAX in
+ generic_write_check_limits()
+
+generic_write_check_limits() stores rlimit(RLIMIT_FSIZE), an unsigned
+long, in a loff_t. A soft limit between 2^63 and RLIM_INFINITY becomes
+negative there, so "pos >= limit" holds for every position: each write
+through generic_write_checks() or copy_file_range() fails with -EFBIG
+and raises SIGXFSZ, although no file position can reach such a limit.
+
+Reproducer (bash counts ulimit -f in 1024-byte blocks, so 2^53 blocks
+is 2^63 bytes):
+
+  $ bash -c 'ulimit -f 9007199254740991; echo hi > /tmp/f'; echo $?
+  0
+  $ bash -c 'ulimit -f 9007199254740992; echo hi > /tmp/f'; echo $?
+  File size limit exceeded
+  153
+
+Before commit 9fd91a90cb98 ("vfs: strengthen checking of file range
+inputs to generic_remap_checks") the limit was an unsigned long in
+generic_write_checks(), and such limits had no effect.
+
+Keep the limit unsigned and apply it only when it is at most LLONG_MAX.
+Smaller limits keep the existing loff_t arithmetic, so their behaviour,
+including for negative positions, is unchanged.
+
+Fixes: 9fd91a90cb98 ("vfs: strengthen checking of file range inputs to generic_remap_checks")
+Reported-by: Jun-ichi Takimoto <takimoto-j@kba.biglobe.ne.jp>
+Closes: https://lore.kernel.org/linux-fsdevel/8F9EB913-3AC3-4D89-9DA3-427029F6D211@kba.biglobe.ne.jp/
+Cc: stable@vger.kernel.org
+Signed-off-by: Ding Feng <dingf3ng@gmail.com>
+Link: https://patch.msgid.link/20261119031026.7985-2-dingf3ng@gmail.com
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 3f6eaa87ab428ea24d4048b081239162d496a9c5)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/read_write.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/fs/read_write.c b/fs/read_write.c
+index 32068baca3149..e28adb2880196 100644
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -1717,14 +1717,15 @@ int generic_write_check_limits(struct file *file, loff_t pos, loff_t *count)
+ {
+ 	struct inode *inode = file->f_mapping->host;
+ 	loff_t max_size = inode->i_sb->s_maxbytes;
+-	loff_t limit = rlimit(RLIMIT_FSIZE);
++	u64 limit = rlimit(RLIMIT_FSIZE);
+ 
+-	if (limit != RLIM_INFINITY) {
+-		if (pos >= limit) {
++	/* No file position reaches a limit above LLONG_MAX. */
++	if (limit != RLIM_INFINITY && limit <= LLONG_MAX) {
++		if (pos >= (loff_t)limit) {
+ 			send_sig(SIGXFSZ, current, 0);
+ 			return -EFBIG;
+ 		}
+-		*count = min(*count, limit - pos);
++		*count = min(*count, (loff_t)limit - pos);
+ 	}
+ 
+ 	if (!(file->f_flags & O_LARGEFILE))
+-- 
+2.47.3
+

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mehtab Zafar <hello@mzfr.me>
+Date: Sat, 28 Nov 2026 13:42:40 +0000
+Subject: [PATCH] splice: return immediately for zero-length file-to-pipe
+ splices
+
+sendfile() to a pipe calls splice_file_to_pipe() directly. Unlike
+splice(), this path reaches wait_for_space() before the lower-level read
+handles a zero length. A zero-count sendfile() therefore blocks on a
+full blocking pipe and returns -EAGAIN on a full nonblocking pipe.
+
+There is no data to enqueue for a zero-length transfer. Return 0 before
+locking or waiting for pipe space, matching splice() behavior.
+
+This bug was found with AI assistance, which also helped
+prepare the fix, tests, and description.
+
+Fixes: b964bf53e540 ("teach sendfile(2) to handle send-to-pipe directly")
+Cc: stable@vger.kernel.org
+Signed-off-by: Mehtab Zafar <hello@mzfr.me>
+Link: https://patch.msgid.link/20261128134221.64884-2-hello@mzfr.me
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 8cefac6c4ee780f219b00b5e89c0b10964f45a12)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/splice.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/fs/splice.c b/fs/splice.c
+index a1fb42518c5c3..1730591c0b970 100644
+--- a/fs/splice.c
++++ b/fs/splice.c
+@@ -1288,6 +1288,9 @@ ssize_t splice_file_to_pipe(struct file *in,
+ {
+ 	ssize_t ret;
+ 
++	if (!len)
++		return 0;
++
+ 	pipe_lock(opipe);
+ 	ret = wait_for_space(opipe, flags);
+ 	if (!ret)
+-- 
+2.47.3
+

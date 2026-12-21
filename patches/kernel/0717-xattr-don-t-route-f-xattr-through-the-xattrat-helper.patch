@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Mon, 30 Nov 2026 16:51:37 +0100
+Subject: [PATCH] xattr: don't route f*xattr() through the *xattrat() helpers
+
+Commit 6140be90ec70 ("fs/xattr: add *at family syscalls") turned the
+f*xattr() system calls into *xattrat() calls with a NULL path and
+AT_EMPTY_PATH. Commit f520bed25d17 ("fs/xattr: Fix handling of AT_FDCWD
+in setxattrat(2) and getxattrat(2)") then made the helpers resolve
+AT_FDCWD with an empty path to the current working directory. So
+fsetxattr(AT_FDCWD, ...) and fgetxattr(AT_FDCWD, ...) now operate on
+the current working directory instead of failing with EBADF.
+
+Do what fchmod() and fchown() do and let the f*xattr() system calls
+resolve the file descriptor themselves. They never need a path lookup
+and the *xattrat() helpers are left to the path based system calls.
+
+Fixes: f520bed25d17 ("fs/xattr: Fix handling of AT_FDCWD in setxattrat(2) and getxattrat(2)")
+Cc: stable@vger.kernel.org # v6.15+
+Link: https://patch.msgid.link/20261130-work-xattr-at_fdcwd-misc-v1-1-ab8a1727f992@kernel.org
+Reviewd-by: Andreas Gruenbacher <agruenba@redhat.com>
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit e3f23e32270797e59ae8a48c549798034434e33b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/xattr.c | 61 +++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 56 insertions(+), 5 deletions(-)
+
+diff --git a/fs/xattr.c b/fs/xattr.c
+index 30c450401ad99..cbcccf00c6f18 100644
+--- a/fs/xattr.c
++++ b/fs/xattr.c
+@@ -753,8 +753,27 @@ SYSCALL_DEFINE5(lsetxattr, const char __user *, pathname,
+ SYSCALL_DEFINE5(fsetxattr, int, fd, const char __user *, name,
+ 		const void __user *,value, size_t, size, int, flags)
+ {
+-	return path_setxattrat(fd, NULL, AT_EMPTY_PATH, name,
+-			       value, size, flags);
++	struct xattr_name kname;
++	struct kernel_xattr_ctx ctx = {
++		.cvalue	= value,
++		.kvalue	= NULL,
++		.size	= size,
++		.kname	= &kname,
++		.flags	= flags,
++	};
++	int error;
++
++	CLASS(fd, f)(fd);
++	if (fd_empty(f))
++		return -EBADF;
++
++	error = setxattr_copy(name, &ctx);
++	if (error)
++		return error;
++
++	error = file_setxattr(fd_file(f), &ctx);
++	kvfree(ctx.kvalue);
++	return error;
+ }
+ 
+ /*
+@@ -892,7 +911,24 @@ SYSCALL_DEFINE4(lgetxattr, const char __user *, pathname,
+ SYSCALL_DEFINE4(fgetxattr, int, fd, const char __user *, name,
+ 		void __user *, value, size_t, size)
+ {
+-	return path_getxattrat(fd, NULL, AT_EMPTY_PATH, name, value, size);
++	struct xattr_name kname;
++	struct kernel_xattr_ctx ctx = {
++		.value    = value,
++		.size     = size,
++		.kname    = &kname,
++		.flags    = 0,
++	};
++	ssize_t error;
++
++	CLASS(fd, f)(fd);
++	if (fd_empty(f))
++		return -EBADF;
++
++	error = import_xattr_name(&kname, name);
++	if (error)
++		return error;
++
++	return file_getxattr(fd_file(f), &ctx);
+ }
+ 
+ /*
+@@ -996,7 +1032,11 @@ SYSCALL_DEFINE3(llistxattr, const char __user *, pathname, char __user *, list,
+ 
+ SYSCALL_DEFINE3(flistxattr, int, fd, char __user *, list, size_t, size)
+ {
+-	return path_listxattrat(fd, NULL, AT_EMPTY_PATH, list, size);
++	CLASS(fd, f)(fd);
++	if (fd_empty(f))
++		return -EBADF;
++
++	return file_listxattr(fd_file(f), list, size);
+ }
+ 
+ /*
+@@ -1091,7 +1131,18 @@ SYSCALL_DEFINE2(lremovexattr, const char __user *, pathname,
+ 
+ SYSCALL_DEFINE2(fremovexattr, int, fd, const char __user *, name)
+ {
+-	return path_removexattrat(fd, NULL, AT_EMPTY_PATH, name);
++	struct xattr_name kname;
++	int error;
++
++	CLASS(fd, f)(fd);
++	if (fd_empty(f))
++		return -EBADF;
++
++	error = import_xattr_name(&kname, name);
++	if (error)
++		return error;
++
++	return file_removexattr(fd_file(f), &kname);
+ }
+ 
+ int xattr_list_one(char **buffer, ssize_t *remaining_size, const char *name)
+-- 
+2.47.3
+

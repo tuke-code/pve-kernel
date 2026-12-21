@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Paulo Alcantara <pc@manguebit.org>
+Date: Thu, 10 Dec 2026 18:30:51 -0300
+Subject: [PATCH] netfs: Advance the iterator by what a synchronous unbuffered
+ write sent
+
+netfs_unbuffered_write_iter_locked() consumes the whole of a user
+iterator up front and never advances a kernel one, so a short
+synchronous write leaves the iterator out of step with the file
+position.  No caller retries the remainder of such a write today, but
+the following patches issue O_APPEND and cifs strict writes from aio and
+io_uring synchronously, and io_uring would then resend the wrong data or
+nothing at all.
+
+Leave the iterator advanced by the amount written.
+
+Fixes: 153a9961b551 ("netfs: Implement unbuffered/DIO write support")
+Cc: stable@vger.kernel.org
+Reviewed-by: David Howells <dhowells@redhat.com>
+Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+Link: https://patch.msgid.link/20261213161520.1603884-2-pc@manguebit.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 6eb943d1d6aaf92a9bf8888a4982aed927aea878)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ fs/netfs/direct_write.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/fs/netfs/direct_write.c b/fs/netfs/direct_write.c
+index 75a7ca9b71527..a205c1b2f4082 100644
+--- a/fs/netfs/direct_write.c
++++ b/fs/netfs/direct_write.c
+@@ -308,6 +308,12 @@ ssize_t netfs_unbuffered_write_iter_locked(struct kiocb *iocb, struct iov_iter *
+ 			ret = wreq->error;
+ 		}
+ 
++		n = umin(wreq->transferred, wreq->len);
++		if (user_backed_iter(iter))
++			iov_iter_revert(iter, wreq->len - n);
++		else
++			iov_iter_advance(iter, n);
++
+ 		netfs_put_request(wreq, netfs_rreq_trace_put_complete);
+ 	}
+ 
+-- 
+2.47.3
+
