@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sat, 31 Oct 2026 15:46:48 +0100
+Subject: [PATCH] PCI/proc: don't truncate the position of config space
+ accesses
+
+proc_bus_pci_write() truncates the file position to an int. A pwrite()
+at an offset like 0xfffff000 turns it negative, the check against the
+size of the config space passes and the count it clamps to ends up
+larger than what was written. The loop then reads past the end of the
+caller's buffer and writes all of it into config space at negative
+offsets, which pci_user_write_config_*() pass on to the config
+accessors unchecked. The write also returns more than it was asked to
+write.
+
+An offset above 4G that truncates to a small positive value writes to
+the start of config space instead. proc_bus_pci_read() keeps the
+position in an unsigned int, so a read at such an offset returns the
+start of config space instead of hitting EOF.
+
+Keep the position in a loff_t and the sizes in a size_t, the types the
+file API hands in, so nothing is narrowed. That the size of the config
+space is an int in struct pci_dev is a separate matter, as Linus pointed
+out (cf. [1]).
+
+[1]: https://lore.kernel.org/all/CAHk-=wiBsoUD=_V3vQr+sgArezxdk0aVk+_8yTX+gK+JVyNH+w@mail.gmail.com
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Cc: stable@vger.kernel.org
+Link: https://patch.msgid.link/20261104-work-procfs-bugfixes-v2-15-021c84d852e0@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 0f7635defdd703fed9451ff9f9407d6437c368e0)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/pci/proc.c | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/pci/proc.c b/drivers/pci/proc.c
+index f5fd860a0540b..312b9cec26f86 100644
+--- a/drivers/pci/proc.c
++++ b/drivers/pci/proc.c
+@@ -32,8 +32,8 @@ static ssize_t proc_bus_pci_read(struct file *file, char __user *buf,
+ 				 size_t nbytes, loff_t *ppos)
+ {
+ 	struct pci_dev *dev = pde_data(file_inode(file));
+-	unsigned int pos = *ppos;
+-	unsigned int cnt, size;
++	loff_t pos;
++	size_t cnt, size;
+ 
+ 	/*
+ 	 * Normal users can read only the standardized portion of the
+@@ -51,8 +51,9 @@ static ssize_t proc_bus_pci_read(struct file *file, char __user *buf,
+ 	if (!nbytes)
+ 		return 0;
+ 
+-	if (pos >= size)
++	if (*ppos >= size)
+ 		return 0;
++	pos = *ppos;
+ 	if (nbytes >= size)
+ 		nbytes = size;
+ 	if (pos + nbytes > size)
+@@ -119,9 +120,10 @@ static ssize_t proc_bus_pci_write(struct file *file, const char __user *buf,
+ {
+ 	struct inode *ino = file_inode(file);
+ 	struct pci_dev *dev = pde_data(ino);
+-	int pos = *ppos;
+-	int size = dev->cfg_size;
+-	int cnt, ret;
++	size_t size = dev->cfg_size;
++	loff_t pos;
++	size_t cnt;
++	int ret;
+ 
+ 	ret = security_locked_down(LOCKDOWN_PCI_ACCESS);
+ 	if (ret)
+@@ -130,14 +132,16 @@ static ssize_t proc_bus_pci_write(struct file *file, const char __user *buf,
+ 	if (!nbytes)
+ 		return 0;
+ 
++	if (*ppos >= size)
++		return 0;
++	pos = *ppos;
++
+ 	if (resource_is_exclusive(&dev->driver_exclusive_resource, pos, nbytes)) {
+-		pci_warn_once(dev, "%s: Unexpected write to kernel-exclusive config offset %x",
++		pci_warn_once(dev, "%s: Unexpected write to kernel-exclusive config offset %llx",
+ 			      current->comm, pos);
+ 		add_taint(TAINT_USER, LOCKDEP_STILL_OK);
+ 	}
+ 
+-	if (pos >= size)
+-		return 0;
+ 	if (nbytes >= size)
+ 		nbytes = size;
+ 	if (pos + nbytes > size)
+-- 
+2.47.3
+

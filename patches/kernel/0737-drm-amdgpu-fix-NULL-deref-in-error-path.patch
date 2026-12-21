@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pierre-Eric Pelloux-Prayer <pierre-eric.pelloux-prayer@amd.com>
+Date: Thu, 29 Oct 2026 16:19:48 +0100
+Subject: [PATCH] drm/amdgpu: fix NULL deref in error path
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+If we hit the "error_free_root" error path, amdgpu_vm_pt_free_root
+is called which will clear vm->root.bo so calling amdgpu_bo_unreserve
+will crash.
+Since root_bo is a reference to the BO previously installed as
+vm->root.bo, use it.
+
+Fixes: 8473bfdcb5b1 ("drm/amdgpu: fix error handling in amdgpu_vm_init")
+Signed-off-by: Pierre-Eric Pelloux-Prayer <pierre-eric.pelloux-prayer@amd.com>
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+(cherry picked from commit b03a5b1e3cce7733467d198570e79a4fcfa4cf61)
+Cc: stable@vger.kernel.org
+(cherry picked from commit 677cb870c2be354109597428f9d8651208465877)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 3d993610585cf..4057c44c24c7d 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2688,7 +2688,7 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 		vm->pasid = 0;
+ 	}
+ 	amdgpu_vm_pt_free_root(adev, vm);
+-	amdgpu_bo_unreserve(vm->root.bo);
++	amdgpu_bo_unreserve(root_bo);
+ 	amdgpu_bo_unref(&root_bo);
+ 
+ error_free_delayed:
+-- 
+2.47.3
+
