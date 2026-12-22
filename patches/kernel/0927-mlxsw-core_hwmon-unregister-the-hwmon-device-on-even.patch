@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wentao Liang <vulab@iscas.ac.cn>
+Date: Tue, 3 Nov 2026 10:28:50 +0000
+Subject: [PATCH] mlxsw: core_hwmon: unregister the hwmon device on event ops
+ failure
+
+If mlxsw_linecards_event_ops_register() fails, the error path calls
+hwmon_device_unregister() with line_cards[0].hwmon_dev, but that field
+is assigned only after the registration succeeds and is therefore
+still NULL. The hwmon device returned by
+hwmon_device_register_with_groups() is never unregistered, and the
+error path dereferences a NULL device.
+
+Unregister the hwmon_dev local variable instead.
+
+Cc: stable+noautosel@kernel.org # untested fix to unlikely driver error path
+Fixes: 99a03b3193f6 ("mlxsw: core_hwmon: Add interfaces for line card initialization and de-initialization")
+Signed-off-by: Wentao Liang <vulab@iscas.ac.cn>
+Reviewed-by: Petr Machata <petrm@nvidia.com>
+Link: https://patch.msgid.link/20261103102850.1340455-1-vulab@iscas.ac.cn
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 08f643794931557a4a78c7a83f4ffcfbdacf3807)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/mellanox/mlxsw/core_hwmon.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/mellanox/mlxsw/core_hwmon.c b/drivers/net/ethernet/mellanox/mlxsw/core_hwmon.c
+index a5e7aee730d6a..16644f367df69 100644
+--- a/drivers/net/ethernet/mellanox/mlxsw/core_hwmon.c
++++ b/drivers/net/ethernet/mellanox/mlxsw/core_hwmon.c
+@@ -920,7 +920,7 @@ int mlxsw_hwmon_init(struct mlxsw_core *mlxsw_core,
+ 	return 0;
+ 
+ err_linecards_event_ops_register:
+-	hwmon_device_unregister(mlxsw_hwmon->line_cards[0].hwmon_dev);
++	hwmon_device_unregister(hwmon_dev);
+ err_hwmon_register:
+ err_temp_gearbox_init:
+ err_temp_module_init:
+-- 
+2.47.3
+

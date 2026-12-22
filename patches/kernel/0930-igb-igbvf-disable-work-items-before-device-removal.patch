@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xuanqiang Luo <luoxuanqiang@kylinos.cn>
+Date: Thu, 12 Nov 2026 16:58:19 -0800
+Subject: [PATCH] igb/igbvf: disable work items before device removal
+
+A watchdog work item that is already running can queue the reset work after
+the remove path has canceled it. The netdev Tx timeout handler can also
+queue the reset work until unregister_netdev() shuts the interface down.
+In igb, device reset interrupts provide another enqueue path. The reset
+work may then run after free_netdev(), resulting in access to the freed
+adapter memory.
+
+Although igb_reset_task() checks __IGB_DOWN, checking the bit already
+dereferences the adapter and therefore cannot protect its lifetime.
+
+Disable the watchdog work first and the reset work second in both drivers.
+Disabling the work items also prevents racing attempts to queue them during
+device removal.
+
+Cc: stable+noautosel@kernel.org # untested fix for a driver (de)init path race
+Fixes: 760141a53e5d ("igb[v],ixgbe: don't use flush_scheduled_work()")
+Signed-off-by: Xuanqiang Luo <luoxuanqiang@kylinos.cn>
+Reviewed-by: Aleksandr Loktionov <aleksandr.loktionov@intel.com>
+Tested-by: Alexander Nowlin <alexander.nowlin@intel.com>
+Signed-off-by: Tony Nguyen <anthony.l.nguyen@intel.com>
+Link: https://patch.msgid.link/20261113005823.130021-3-anthony.l.nguyen@intel.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 5efe340e9ab92d9820c95e7af9a2f11e236d26b8)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/intel/igb/igb_main.c | 4 ++--
+ drivers/net/ethernet/intel/igbvf/netdev.c | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/ethernet/intel/igb/igb_main.c b/drivers/net/ethernet/intel/igb/igb_main.c
+index ce91dda00ec0e..c97c46538211e 100644
+--- a/drivers/net/ethernet/intel/igb/igb_main.c
++++ b/drivers/net/ethernet/intel/igb/igb_main.c
+@@ -3887,8 +3887,8 @@ static void igb_remove(struct pci_dev *pdev)
+ 	timer_delete_sync(&adapter->watchdog_timer);
+ 	timer_delete_sync(&adapter->phy_info_timer);
+ 
+-	cancel_work_sync(&adapter->reset_task);
+-	cancel_work_sync(&adapter->watchdog_task);
++	disable_work_sync(&adapter->watchdog_task);
++	disable_work_sync(&adapter->reset_task);
+ 
+ #ifdef CONFIG_IGB_DCA
+ 	if (adapter->flags & IGB_FLAG_DCA_ENABLED) {
+diff --git a/drivers/net/ethernet/intel/igbvf/netdev.c b/drivers/net/ethernet/intel/igbvf/netdev.c
+index 88c6ce5040e29..a0d6341a6a906 100644
+--- a/drivers/net/ethernet/intel/igbvf/netdev.c
++++ b/drivers/net/ethernet/intel/igbvf/netdev.c
+@@ -2901,8 +2901,8 @@ static void igbvf_remove(struct pci_dev *pdev)
+ 	set_bit(__IGBVF_DOWN, &adapter->state);
+ 	timer_delete_sync(&adapter->watchdog_timer);
+ 
+-	cancel_work_sync(&adapter->reset_task);
+-	cancel_work_sync(&adapter->watchdog_task);
++	disable_work_sync(&adapter->watchdog_task);
++	disable_work_sync(&adapter->reset_task);
+ 
+ 	unregister_netdev(netdev);
+ 
+-- 
+2.47.3
+

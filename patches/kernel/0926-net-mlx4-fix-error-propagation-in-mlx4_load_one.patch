@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mohammad Shahid <mdshahid03@gmail.com>
+Date: Wed, 9 Dec 2026 07:48:36 +0530
+Subject: [PATCH] net/mlx4: fix error propagation in mlx4_load_one()
+
+Several error paths in mlx4_load_one() can jump to cleanup
+labels without setting err to failure value.
+
+When mlx4_check_dev_cap() rejects a VF configuration, its
+return value is not propagated at two call sites. As a result
+err can remain zero even though device initialization is
+being aborted.
+
+Similarly, When SRIOV_VALID_STATE() fails in the non-SYS_EQS
+path mlx4_load_one() jumps to err_sriov without setting err.
+
+Propagate the return value from mlx4_check_dev_cap() at both
+call and set err to -EINVAL when SR-IOV state validation fails.
+
+Discovery:
+-The original missing error propagation was reported by
+Clang Static Analyzer.
+-Follow-up Sashiko analysis identified
+additional error paths in mlx4_load_one() with the same issue
+
+Testing:
+-Ran Clang static Analyzer on the mlx4 driver. No warning
+directly identified the modified error-propagation sites.
+-mlx4 source compilation with LLVM succeeded.
+
+-Hardware testing of the legacy SR-IOV error paths was
+not performed.
+
+Fixes: de966c592802 ("net/mlx4_core: Support more than 64 VFs")
+Fixes: 7ae0e400cd93 ("net/mlx4_core: Flexible (asymmetric) allocation of EQs and MSI-X vectors for PF/VFs")
+Cc: stable+noautosel@kernel.org # untested fix to unlikely driver error path
+Signed-off-by: Mohammad Shahid <mdshahid03@gmail.com>
+Reviewed-by: Tariq Toukan <tariqt@nvidia.com>
+Link: https://patch.msgid.link/20261209021836.8543-1-mdshahid03@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 5d3c93171e62a9892679b0c19d591533521a24bc)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/mellanox/mlx4/main.c | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/ethernet/mellanox/mlx4/main.c b/drivers/net/ethernet/mellanox/mlx4/main.c
+index e6b7e75894ff1..9ee6943b0b433 100644
+--- a/drivers/net/ethernet/mellanox/mlx4/main.c
++++ b/drivers/net/ethernet/mellanox/mlx4/main.c
+@@ -3331,10 +3331,6 @@ static u64 mlx4_enable_sriov(struct mlx4_dev *dev, struct pci_dev *pdev,
+ 	return dev_flags & ~MLX4_FLAG_MASTER;
+ }
+ 
+-enum {
+-	MLX4_DEV_CAP_CHECK_NUM_VFS_ABOVE_64 = -1,
+-};
+-
+ static int mlx4_check_dev_cap(struct mlx4_dev *dev, struct mlx4_dev_cap *dev_cap,
+ 			      int *nvfs)
+ {
+@@ -3344,7 +3340,7 @@ static int mlx4_check_dev_cap(struct mlx4_dev *dev, struct mlx4_dev_cap *dev_cap
+ 	    requested_vfs >= 64) {
+ 		mlx4_err(dev, "Requested %d VFs, but FW does not support more than 64\n",
+ 			 requested_vfs);
+-		return MLX4_DEV_CAP_CHECK_NUM_VFS_ABOVE_64;
++		return -EINVAL;
+ 	}
+ 	return 0;
+ }
+@@ -3505,7 +3501,8 @@ static int mlx4_load_one(struct pci_dev *pdev, int pci_dev_data,
+ 				goto err_fw;
+ 			}
+ 
+-			if (mlx4_check_dev_cap(dev, dev_cap, nvfs))
++			err = mlx4_check_dev_cap(dev, dev_cap, nvfs);
++			if (err)
+ 				goto err_fw;
+ 
+ 			if (!(dev_cap->flags2 & MLX4_DEV_CAP_FLAG2_SYS_EQS)) {
+@@ -3519,6 +3516,7 @@ static int mlx4_load_one(struct pci_dev *pdev, int pci_dev_data,
+ 				dev->flags = dev_flags;
+ 				if (!SRIOV_VALID_STATE(dev->flags)) {
+ 					mlx4_err(dev, "Invalid SRIOV state\n");
++					err = -EINVAL;
+ 					goto err_sriov;
+ 				}
+ 				err = mlx4_reset(dev);
+@@ -3540,7 +3538,8 @@ static int mlx4_load_one(struct pci_dev *pdev, int pci_dev_data,
+ 				goto err_fw;
+ 			}
+ 
+-			if (mlx4_check_dev_cap(dev, dev_cap, nvfs))
++			err = mlx4_check_dev_cap(dev, dev_cap, nvfs);
++			if (err)
+ 				goto err_fw;
+ 		}
+ 	}
+-- 
+2.47.3
+

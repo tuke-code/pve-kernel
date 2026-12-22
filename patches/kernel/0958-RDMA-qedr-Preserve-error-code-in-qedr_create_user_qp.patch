@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lee Jones <lee@kernel.org>
+Date: Mon, 7 Dec 2026 11:51:06 +0000
+Subject: [PATCH] RDMA/qedr: Preserve error code in qedr_create_user_qp()
+
+When qedr_create_user_qp() fails after creating the hardware QP, the err
+label overwrites rc with the return value of rdma_destroy_qp().  When
+teardown succeeds, rc becomes 0 and qedr_create_user_qp() returns
+success after cleaning up the QP, leaving a destroyed QP registered with
+the IB core and causing a use-after-free.
+
+Store the return value of rdma_destroy_qp() in a separate variable so
+the original error code in rc is returned to the caller.
+
+Fixes: df15856132bc ("RDMA/qedr: restructure functions that create/destroy QPs")
+Link: https://patch.msgid.link/r/20261207115153.2995616-9-lee@kernel.org
+Closes: https://sashiko.dev/#/bug/linux-9b8b2192-0681-4623-9a3c-9db246d3dc73
+Cc: stable@vger.kernel.org
+Signed-off-by: Lee Jones <lee@kernel.org>
+Signed-off-by: Jason Gunthorpe <jgg@nvidia.com>
+(cherry picked from commit fc96cadebb2fe9387e8a187d3497ace345651887)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/qedr/verbs.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/infiniband/hw/qedr/verbs.c b/drivers/infiniband/hw/qedr/verbs.c
+index 022f29bbbca93..a84fdb69e1e30 100644
+--- a/drivers/infiniband/hw/qedr/verbs.c
++++ b/drivers/infiniband/hw/qedr/verbs.c
+@@ -1846,6 +1846,7 @@ static int qedr_create_user_qp(struct qedr_dev *dev,
+ 	int alloc_and_init = rdma_protocol_roce(&dev->ibdev, 1);
+ 	struct qedr_ucontext *ctx = NULL;
+ 	struct qedr_pd *pd = NULL;
++	int destroy_rc;
+ 	int rc = 0;
+ 
+ 	qp->create_type = QEDR_QP_CREATE_USER;
+@@ -1978,9 +1979,9 @@ static int qedr_create_user_qp(struct qedr_dev *dev,
+ 	qedr_qp_user_print(dev, qp);
+ 	return rc;
+ err:
+-	rc = dev->ops->rdma_destroy_qp(dev->rdma_ctx, qp->qed_qp);
+-	if (rc)
+-		DP_ERR(dev, "create qp: fatal fault. rc=%d", rc);
++	destroy_rc = dev->ops->rdma_destroy_qp(dev->rdma_ctx, qp->qed_qp);
++	if (destroy_rc)
++		DP_ERR(dev, "create qp: fatal fault. rc=%d", destroy_rc);
+ 
+ err1:
+ 	qedr_cleanup_user(dev, ctx, qp);
+-- 
+2.47.3
+

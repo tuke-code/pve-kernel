@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ziheng Wei <zihengw03@163.com>
+Date: Fri, 4 Dec 2026 11:11:10 +0800
+Subject: [PATCH] sfc: siena: use reset_work in efx_siena_sriov_reset_vf_work()
+
+efx_siena_sriov_reset_vf_work() is initialized on vf->reset_work via
+INIT_WORK(&vf->reset_work, efx_siena_sriov_reset_vf_work), but computes
+vf using container_of(work, struct siena_vf, req) instead.
+
+When the work item runs, container_of() computes a mis-offset struct
+siena_vf pointer, causing vf->efx to read an unrelated field instead of
+the real struct efx_nic pointer and triggering an invalid pointer
+dereference and kernel oops in efx_siena_alloc_buffer().
+
+Use the matching reset_work member in container_of().
+
+Found by LLM-assisted static analysis. Compile-tested on x86_64.
+
+Fixes: cd2d5b529cdb ("sfc: Add SR-IOV back-end support for SFC9000 family")
+Cc: stable+noautosel@kernel.org # static analysis, not repro'd, since start.
+Signed-off-by: Ziheng Wei <zihengw03@163.com>
+Reviewed-by: Alex Austin <alex.austin@amd.com>
+Link: https://patch.msgid.link/20261204031110.1758569-1-zihengw03@163.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit d2018cc95ec113f225f5848216a2e271d7ccf09a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/sfc/siena/siena_sriov.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/sfc/siena/siena_sriov.c b/drivers/net/ethernet/sfc/siena/siena_sriov.c
+index d9789330f8dcd..c4f53243dd565 100644
+--- a/drivers/net/ethernet/sfc/siena/siena_sriov.c
++++ b/drivers/net/ethernet/sfc/siena/siena_sriov.c
+@@ -1008,7 +1008,7 @@ static void efx_siena_sriov_reset_vf(struct siena_vf *vf,
+ 
+ static void efx_siena_sriov_reset_vf_work(struct work_struct *work)
+ {
+-	struct siena_vf *vf = container_of(work, struct siena_vf, req);
++	struct siena_vf *vf = container_of(work, struct siena_vf, reset_work);
+ 	struct efx_nic *efx = vf->efx;
+ 	struct efx_buffer buf;
+ 
+-- 
+2.47.3
+

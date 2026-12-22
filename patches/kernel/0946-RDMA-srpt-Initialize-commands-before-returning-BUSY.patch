@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yong Liu <pkfxxxing@gmail.com>
+Date: Fri, 13 Nov 2026 16:38:40 +0800
+Subject: [PATCH] RDMA/srpt: Initialize commands before returning BUSY
+
+srpt_get_send_ioctx() clears ioctx->cmd, but descriptor parsing can fail
+before target_init_cmd() is called. The error path then calls
+target_send_busy(), which dereferences the NULL cmd->se_tfo pointer.
+A remote initiator can trigger this by submitting a command with an
+invalid descriptor table.
+
+Initialize the command before sending BUSY on descriptor parsing errors.
+Do not request an acknowledgment reference since the command will not
+be submitted to target core.
+
+Fixes: 8b8807b9e982 ("scsi: RDMA/srpt: Fix handling of command / TMF submission failure")
+Cc: stable@vger.kernel.org
+Signed-off-by: Yong Liu <pkfxxxing@gmail.com>
+Link: https://patch.msgid.link/20261113083848.1517595-2-pkfxxxing@gmail.com
+Reviewed-by: Bart Van Assche <bvanassche@acm.org>
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit fcce7700cc48e705d692a16f2b73f554cbb1e706)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/ulp/srpt/ib_srpt.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/infiniband/ulp/srpt/ib_srpt.c b/drivers/infiniband/ulp/srpt/ib_srpt.c
+index 504e4d254d52e..af62539d9c527 100644
+--- a/drivers/infiniband/ulp/srpt/ib_srpt.c
++++ b/drivers/infiniband/ulp/srpt/ib_srpt.c
+@@ -1617,6 +1617,13 @@ static void srpt_handle_cmd(struct srpt_rdma_ch *ch,
+ 			pr_err("0x%llx: parsing SRP descriptor table failed.\n",
+ 			       srp_cmd->tag);
+ 		}
++		/*
++		 * Even on -ESHUTDOWN, target_init_cmd() initializes the command
++		 * so it can be completed with BUSY without core submission.
++		 */
++		target_init_cmd(cmd, ch->sess, &send_ioctx->sense_data[0],
++				scsilun_to_int(&srp_cmd->lun), 0,
++				cmd->sam_task_attr, dir, 0);
+ 		goto busy;
+ 	}
+ 
+-- 
+2.47.3
+

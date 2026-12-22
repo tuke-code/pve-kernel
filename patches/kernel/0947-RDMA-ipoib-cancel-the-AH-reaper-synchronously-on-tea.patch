@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chengyu Liu <lui2012qwq@gmail.com>
+Date: Thu, 5 Nov 2026 12:29:22 +0800
+Subject: [PATCH] RDMA/ipoib: cancel the AH reaper synchronously on teardown
+
+ipoib_stop_ah_reaper() uses cancel_delayed_work(), which cannot stop a
+callback that is already running.  ipoib_reap_ah() re-arms itself after
+an unlocked test_bit(IPOIB_STOP_REAPER) check, so a callback that has
+passed the check but has not re-armed yet still queues the delayed work
+after the "stop":
+
+  CPU0 (reaper)                     CPU1 (stop/teardown)
+  test_bit(STOP_REAPER) == 0
+                                    set_bit(STOP_REAPER)
+                                    cancel_delayed_work()  (no-op)
+                                    ... destroy_workqueue(priv->wq)
+  queue_delayed_work(priv->wq, ...)  <- delayed work sits on the timer
+
+destroy_workqueue() cannot see a delayed work that is pending on the
+timer wheel, so the re-armed work fires after the workqueue is
+destroyed and priv is freed: both the queueing onto the dead queue and
+the callback's container_of() on freed memory are use-after-free.
+
+Use cancel_delayed_work_sync(), which waits for a running callback and
+swallows its re-arm while the stop is in flight.  Note that
+ipoib_stop_ah_reaper() also runs on ndo_stop and on the stop/open cycle
+of a heavy flush, so the work must be left enabled for
+ipoib_start_ah_reaper() to re-arm it on the next open;
+cancel_delayed_work_sync() re-enables on the way out, unlike
+disable_delayed_work_sync() which would kill the reaper for good.
+
+The comment above claims ipoib_reap_dead_ahs() "ensures the work is
+really stopped", but it never touches the work item - it only walks
+the dead_ahs list under priv->lock.  The stop guarantee comes from the
+cancel; fix the comment along with it.
+
+Found by static analysis.  Reproduced on a KASAN build running stock
+ib_ipoib on a Soft-RoCE transport (rxe): when a running reaper callback
+escapes the stop and re-arms, the timer fires one second later in
+__run_timer_base() on the destroyed workqueue (slab-use-after-free).
+
+Cc: stable@vger.kernel.org
+Signed-off-by: Chengyu Liu <lui2012qwq@gmail.com>
+Link: https://patch.msgid.link/20261105042922.14733-1-lui2012qwq@gmail.com
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 36d1eca030a37baa00a56bf34962f36263181918)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/ulp/ipoib/ipoib_ib.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/infiniband/ulp/ipoib/ipoib_ib.c b/drivers/infiniband/ulp/ipoib/ipoib_ib.c
+index 81bbb3f7c1132..5ed4f709cb405 100644
+--- a/drivers/infiniband/ulp/ipoib/ipoib_ib.c
++++ b/drivers/infiniband/ulp/ipoib/ipoib_ib.c
+@@ -736,11 +736,11 @@ static void ipoib_start_ah_reaper(struct ipoib_dev_priv *priv)
+ static void ipoib_stop_ah_reaper(struct ipoib_dev_priv *priv)
+ {
+ 	set_bit(IPOIB_STOP_REAPER, &priv->flags);
+-	cancel_delayed_work(&priv->ah_reap_task);
++	cancel_delayed_work_sync(&priv->ah_reap_task);
+ 	/*
+ 	 * After ipoib_stop_ah_reaper() we always go through
+-	 * ipoib_reap_dead_ahs() which ensures the work is really stopped and
+-	 * does a final flush out of the dead_ah's list
++	 * ipoib_reap_dead_ahs() which does a final flush out of the
++	 * dead_ah's list
+ 	 */
+ }
+ 
+-- 
+2.47.3
+

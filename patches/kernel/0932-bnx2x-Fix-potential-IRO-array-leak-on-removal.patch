@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Guangshuo Li <liguangshuo@mail.sdu.edu.cn>
+Date: Thu, 12 Nov 2026 21:59:10 +0800
+Subject: [PATCH] bnx2x: Fix potential IRO array leak on removal
+
+Firmware initialization allocates a separate IRO array, but
+bnx2x_release_firmware() only frees the other parsed tables. Removing
+the device loses the array pointer with the netdev.
+
+Free the IRO array with the remaining firmware tables.
+Found by an LLM.
+
+Cc: stable+noautosel@kernel.org # untested fix for a driver (de)init path
+Fixes: 523224a3b3cd ("bnx2x, cnic, bnx2i: use new FW/HSI")
+Signed-off-by: Guangshuo Li <liguangshuo@mail.sdu.edu.cn>
+Reviewed-by: Daniel Machon <daniel.machon@microchip.com>
+Link: https://patch.msgid.link/20261112-88a3a7ff32-net-bnx2x@mail.sdu.edu.cn
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 155ee713927831f0edc3e188587e9d3abb0e45a3)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c b/drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c
+index a60c9a21f170d..59cf342eff66c 100644
+--- a/drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c
++++ b/drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c
+@@ -13489,6 +13489,7 @@ static int bnx2x_init_firmware(struct bnx2x *bp)
+ 
+ static void bnx2x_release_firmware(struct bnx2x *bp)
+ {
++	kfree(bp->iro_arr);
+ 	kfree(bp->init_ops_offsets);
+ 	kfree(bp->init_ops);
+ 	kfree(bp->init_data);
+-- 
+2.47.3
+

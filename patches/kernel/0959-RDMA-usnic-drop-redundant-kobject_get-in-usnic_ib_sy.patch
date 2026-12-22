@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ziheng Wei <zihengw03@163.com>
+Date: Wed, 2 Dec 2026 19:03:28 +0800
+Subject: [PATCH] RDMA/usnic: drop redundant kobject_get() in
+ usnic_ib_sysfs_register_usdev()
+
+usnic_ib_sysfs_register_usdev() takes an explicit reference on
+&us_ibdev->ib_dev.dev.kobj before calling kobject_create_and_add("qpn",
+&us_ibdev->ib_dev.dev.kobj). However, kobject_create_and_add() already
+takes a reference on the parent kobject (and releases it when qpn_kobj is
+cleaned up), while usnic_ib_sysfs_unregister_usdev() only calls
+kobject_put(us_ibdev->qpn_kobj). The extra reference on
+&us_ibdev->ib_dev.dev.kobj is therefore leaked on every successful
+registration, preventing ib_dev release on unregister.
+
+Remove the redundant kobject_get() and its error-path kobject_put().
+
+Found by LLM-assisted static analysis. Compile-tested on x86_64.
+
+Fixes: e3cf00d0a87f ("IB/usnic: Add Cisco VIC low-level hardware driver")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ziheng Wei <zihengw03@163.com>
+Link: https://patch.msgid.link/20261202110328.1641413-1-zihengw03@163.com
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 3bd41caf564c580abef19e27cd06e47b0fce3472)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/usnic/usnic_ib_sysfs.c | 5 +----
+ 1 file changed, 1 insertion(+), 4 deletions(-)
+
+diff --git a/drivers/infiniband/hw/usnic/usnic_ib_sysfs.c b/drivers/infiniband/hw/usnic/usnic_ib_sysfs.c
+index fdb63a8fb9974..3f3326444924e 100644
+--- a/drivers/infiniband/hw/usnic/usnic_ib_sysfs.c
++++ b/drivers/infiniband/hw/usnic/usnic_ib_sysfs.c
+@@ -252,13 +252,10 @@ static struct kobj_type usnic_ib_qpn_type = {
+ int usnic_ib_sysfs_register_usdev(struct usnic_ib_dev *us_ibdev)
+ {
+ 	/* create kernel object for looking at individual QPs */
+-	kobject_get(&us_ibdev->ib_dev.dev.kobj);
+ 	us_ibdev->qpn_kobj = kobject_create_and_add("qpn",
+ 			&us_ibdev->ib_dev.dev.kobj);
+-	if (us_ibdev->qpn_kobj == NULL) {
+-		kobject_put(&us_ibdev->ib_dev.dev.kobj);
++	if (!us_ibdev->qpn_kobj)
+ 		return -ENOMEM;
+-	}
+ 
+ 	return 0;
+ }
+-- 
+2.47.3
+

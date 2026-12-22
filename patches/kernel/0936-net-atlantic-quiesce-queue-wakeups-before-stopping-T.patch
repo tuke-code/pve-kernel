@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hanson Wang <hanson.wang@ugreen.com>
+Date: Fri, 11 Dec 2026 16:59:22 +0800
+Subject: [PATCH] net: atlantic: quiesce queue wakeups before stopping TX
+
+Changing LRO while the interface is up can panic in aq_nic_map_skb().
+A DXP4800 Plus report captures an IGMP timer transmitting on one CPU
+while dockerd is in aq_nic_init() on another:
+
+  aq_ndev_open
+  aq_ndev_set_features
+  __netdev_update_features
+  netif_disable_lro
+  dev_disable_lro
+  devinet_sysctl_forward
+
+The faulting store clears dx_buff->flags with buff_ring NULL and
+sw_tail still nonzero. aq_ndev_set_features() calls aq_ndev_close()
+and aq_ndev_open() directly, so qdiscs remain active during this
+internal restart.
+
+aq_nic_stop() stops the TX queues before cancelling service work,
+freeing the link IRQ and disabling NAPI. A pending link update or
+TX completion can therefore wake the queues again. SKB transmission
+can then reach the rings after aq_nic_deinit() has freed them.
+
+Move the queue stop after those wakeup sources have been quiesced.
+Keep the rings allocated while draining them, then use a single
+netif_tx_disable() to drain SKB transmit before hw_stop() and deinit.
+
+Also block external ndo_xdp_xmit before looking up configuration or
+rings. Internal restarts leave IFF_UP set, and XDP transmit can wake
+queues through aq_nic_xmit_xdpf(). Publish the gate only after ring
+initialization, and wait for readers that passed it before stopping
+TX. The internal close only disables NAPI; it does not delete the
+normal NAPI instances or otherwise wait for an RCU grace period.
+Thus synchronize_net() is needed to drain external XDP transmitters.
+
+The unpatched driver reproduced the oops after about 30 iterations
+of the aging test. With this patch applied, 1000 iterations completed
+without the oops on both mainline and 6.18.15.
+
+Fixes: 3aec6412e007 ("aquantia: Fix Tx queue hangups")
+Cc: stable@vger.kernel.org
+Link: https://lore.kernel.org/netdev/20261109071935.2945421-1-hanson.wang@ugreen.com/
+Signed-off-by: Hanson Wang <hanson.wang@ugreen.com>
+Link: https://patch.msgid.link/20261211085922.1100692-1-hanson.wang@ugreen.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit d830c421a75b367841717bea1af2fde854564c6e)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/aquantia/atlantic/aq_nic.c | 17 +++++++++++++++--
+ drivers/net/ethernet/aquantia/atlantic/aq_nic.h |  2 ++
+ .../net/ethernet/aquantia/atlantic/aq_ring.c    | 11 +++++++++++
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/aquantia/atlantic/aq_nic.c b/drivers/net/ethernet/aquantia/atlantic/aq_nic.c
+index ef94478100716..b593c51a755c9 100644
+--- a/drivers/net/ethernet/aquantia/atlantic/aq_nic.c
++++ b/drivers/net/ethernet/aquantia/atlantic/aq_nic.c
+@@ -566,6 +566,8 @@ int aq_nic_start(struct aq_nic_s *self)
+ 
+ 		netdev_set_tc_queue(self->ndev, i, self->aq_vecs, offset);
+ 	}
++	/* Publish the initialized rings to external XDP transmitters. */
++	smp_store_release(&self->xdp_tx_enabled, true);
+ 	netif_tx_start_all_queues(self->ndev);
+ 
+ err_exit:
+@@ -1385,8 +1387,7 @@ int aq_nic_stop(struct aq_nic_s *self)
+ {
+ 	unsigned int i = 0U;
+ 
+-	netif_tx_disable(self->ndev);
+-	netif_carrier_off(self->ndev);
++	WRITE_ONCE(self->xdp_tx_enabled, false);
+ 
+ 	timer_delete_sync(&self->service_timer);
+ 	cancel_work_sync(&self->service_task);
+@@ -1405,6 +1406,18 @@ int aq_nic_stop(struct aq_nic_s *self)
+ 
+ 	aq_ptp_ring_stop(self);
+ 
++	/* Internal restarts disable NAPI without deleting it, so there is
++	 * no implicit RCU grace period. Drain external XDP transmitters
++	 * that passed the admission gate before stopping the TX queues.
++	 */
++	synchronize_net();
++
++	/* Service work, IRQs, NAPI and external XDP can no longer wake
++	 * queues. Drain SKB transmit before aq_nic_deinit() frees rings.
++	 */
++	netif_tx_disable(self->ndev);
++	netif_carrier_off(self->ndev);
++
+ 	return self->aq_hw_ops->hw_stop(self->aq_hw);
+ }
+ 
+diff --git a/drivers/net/ethernet/aquantia/atlantic/aq_nic.h b/drivers/net/ethernet/aquantia/atlantic/aq_nic.h
+index ad33f8586532b..84ac097ba1240 100644
+--- a/drivers/net/ethernet/aquantia/atlantic/aq_nic.h
++++ b/drivers/net/ethernet/aquantia/atlantic/aq_nic.h
+@@ -136,6 +136,8 @@ struct aq_nic_s {
+ 	unsigned int packet_filter;
+ 	unsigned int power_state;
+ 	u8 port;
++	/* Admission gate for ndo_xdp_xmit, drained with synchronize_net(). */
++	bool xdp_tx_enabled;
+ 	const struct aq_hw_ops *aq_hw_ops;
+ 	const struct aq_fw_ops *aq_fw_ops;
+ 	struct aq_nic_cfg_s aq_nic_cfg;
+diff --git a/drivers/net/ethernet/aquantia/atlantic/aq_ring.c b/drivers/net/ethernet/aquantia/atlantic/aq_ring.c
+index 9820b9f8c2102..12b109ddf605d 100644
+--- a/drivers/net/ethernet/aquantia/atlantic/aq_ring.c
++++ b/drivers/net/ethernet/aquantia/atlantic/aq_ring.c
+@@ -19,6 +19,7 @@
+ #include <linux/bpf_trace.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++#include <linux/rcupdate.h>
+ 
+ static void aq_get_rxpages_xdp(struct aq_ring_buff_s *buff,
+ 			       struct xdp_buff *xdp)
+@@ -398,6 +399,14 @@ int aq_xdp_xmit(struct net_device *dev, int num_frames,
+ 	struct aq_nic_cfg_s *aq_cfg;
+ 	struct aq_ring_s *ring;
+ 
++	/* Cover configuration and ring lookups as well as transmission. */
++	rcu_read_lock();
++	/* Pair with aq_nic_start() to observe initialized rings. */
++	if (unlikely(!smp_load_acquire(&aq_nic->xdp_tx_enabled))) {
++		rcu_read_unlock();
++		return -ENETDOWN;
++	}
++
+ 	aq_cfg = aq_nic_get_cfg(aq_nic);
+ 	vec = cpu % aq_cfg->vecs;
+ 	ring = aq_nic->aq_ring_tx[AQ_NIC_CFG_TCVEC2RING(aq_cfg, 0, vec)];
+@@ -409,6 +418,8 @@ int aq_xdp_xmit(struct net_device *dev, int num_frames,
+ 			drop++;
+ 	}
+ 
++	rcu_read_unlock();
++
+ 	return num_frames - drop;
+ }
+ 
+-- 
+2.47.3
+

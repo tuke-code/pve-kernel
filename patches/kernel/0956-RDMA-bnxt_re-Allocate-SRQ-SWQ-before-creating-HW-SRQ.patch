@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lee Jones <lee@kernel.org>
+Date: Mon, 7 Dec 2026 11:51:01 +0000
+Subject: [PATCH] RDMA/bnxt_re: Allocate SRQ SWQ before creating HW SRQ
+
+bnxt_qplib_create_srq() allocates srq->swq after sending the CREATE_SRQ
+firmware command.  If kzalloc_objs() fails for a kernel SRQ, the error
+path frees srq->hwq without destroying the newly created firmware SRQ,
+leaking the hardware resource while leaving firmware referencing freed
+DMA queue pages.
+
+Allocate and initialise srq->swq right after bnxt_qplib_alloc_init_hwq()
+and before issuing the CREATE_SRQ command.
+
+Fixes: 5effcacc8a8f ("RDMA/bnxt_re: Avoid initializing the software queue for user queues")
+Link: https://patch.msgid.link/r/20261207115153.2995616-4-lee@kernel.org
+Closes: https://sashiko.dev/#/bug/linux-3c65743b-c67b-418a-9b25-833601db751b
+Cc: stable@vger.kernel.org
+Signed-off-by: Lee Jones <lee@kernel.org>
+Signed-off-by: Jason Gunthorpe <jgg@nvidia.com>
+(cherry picked from commit d2855e5f3a2953931d7895fd778a5c4f8447aef6)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/bnxt_re/qplib_fp.c | 31 ++++++++++++------------
+ 1 file changed, 16 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/infiniband/hw/bnxt_re/qplib_fp.c b/drivers/infiniband/hw/bnxt_re/qplib_fp.c
+index b4c7b8f582ba9..93db16fc2e1e8 100644
+--- a/drivers/infiniband/hw/bnxt_re/qplib_fp.c
++++ b/drivers/infiniband/hw/bnxt_re/qplib_fp.c
+@@ -649,7 +649,7 @@ int bnxt_qplib_create_srq(struct bnxt_qplib_res *res,
+ 	struct cmdq_create_srq req = {};
+ 	struct bnxt_qplib_pbl *pbl;
+ 	u16 pg_sz_lvl;
+-	int rc, idx;
++	int rc;
+ 
+ 	hwq_attr.res = res;
+ 	hwq_attr.sginfo = &srq->sg_info;
+@@ -659,6 +659,21 @@ int bnxt_qplib_create_srq(struct bnxt_qplib_res *res,
+ 	rc = bnxt_qplib_alloc_init_hwq(&srq->hwq, &hwq_attr);
+ 	if (rc)
+ 		return rc;
++
++	spin_lock_init(&srq->lock);
++	srq->start_idx = 0;
++	srq->last_idx = srq->hwq.max_elements - 1;
++	if (!srq->hwq.is_user) {
++		srq->swq = kzalloc_objs(*srq->swq, srq->hwq.max_elements);
++		if (!srq->swq) {
++			rc = -ENOMEM;
++			goto fail;
++		}
++		for (int idx = 0; idx < srq->hwq.max_elements; idx++)
++			srq->swq[idx].next_idx = idx + 1;
++		srq->swq[srq->last_idx].next_idx = -1;
++	}
++
+ 	srq->dbinfo.flags = 0;
+ 	bnxt_qplib_rcfw_cmd_prep((struct cmdq_base *)&req,
+ 				 CMDQ_BASE_OPCODE_CREATE_SRQ,
+@@ -684,20 +699,6 @@ int bnxt_qplib_create_srq(struct bnxt_qplib_res *res,
+ 	if (rc)
+ 		goto fail;
+ 
+-	spin_lock_init(&srq->lock);
+-	srq->start_idx = 0;
+-	srq->last_idx = srq->hwq.max_elements - 1;
+-	if (!srq->hwq.is_user) {
+-		srq->swq = kzalloc_objs(*srq->swq, srq->hwq.max_elements);
+-		if (!srq->swq) {
+-			rc = -ENOMEM;
+-			goto fail;
+-		}
+-		for (idx = 0; idx < srq->hwq.max_elements; idx++)
+-			srq->swq[idx].next_idx = idx + 1;
+-		srq->swq[srq->last_idx].next_idx = -1;
+-	}
+-
+ 	srq->id = le32_to_cpu(resp.xid);
+ 	srq->dbinfo.hwq = &srq->hwq;
+ 	srq->dbinfo.xid = srq->id;
+-- 
+2.47.3
+

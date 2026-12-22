@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lee Jones <lee@kernel.org>
+Date: Mon, 7 Dec 2026 11:51:08 +0000
+Subject: [PATCH] RDMA/irdma: Do not set affinity hint when request_irq() fails
+
+irdma_cfg_ceq_vector() registers &msix_vec->mask as the IRQ affinity
+hint before checking whether request_irq() succeeded.  When
+request_irq() fails, the error unwind frees rf->iw_msixtbl without
+clearing the failed vector's affinity hint, leaving a dangling pointer
+in the IRQ descriptor.
+
+Check status and return early before calling irq_update_affinity_hint().
+
+Fixes: 44d9e52977a1 ("RDMA/irdma: Implement device initialization definitions")
+Link: https://patch.msgid.link/r/20261207115153.2995616-11-lee@kernel.org
+Closes: https://sashiko.dev/#/bug/linux-5272c2f0-f917-4039-b3c1-86363dd949f6
+Cc: stable@vger.kernel.org
+Signed-off-by: Lee Jones <lee@kernel.org>
+Reviewed-by: Jacob Moroni <jmoroni@google.com>
+Signed-off-by: Jason Gunthorpe <jgg@nvidia.com>
+(cherry picked from commit 81b2d5b686a8b78e8c297b6617b65304b1d161a9)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/irdma/hw.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/infiniband/hw/irdma/hw.c b/drivers/infiniband/hw/irdma/hw.c
+index d8e3dfb732a8e..23de20a6bb266 100644
+--- a/drivers/infiniband/hw/irdma/hw.c
++++ b/drivers/infiniband/hw/irdma/hw.c
+@@ -1243,13 +1243,13 @@ static int irdma_cfg_ceq_vector(struct irdma_pci_f *rf, struct irdma_ceq *iwceq,
+ 		status = request_irq(msix_vec->irq, irdma_ceq_handler, 0,
+ 				     msix_vec->name, iwceq);
+ 	}
++	if (status) {
++		ibdev_dbg(&rf->iwdev->ibdev, "ERR: ceq irq config fail\n");
++		return status;
++	}
+ 	cpumask_clear(&msix_vec->mask);
+ 	cpumask_set_cpu(msix_vec->cpu_affinity, &msix_vec->mask);
+ 	irq_update_affinity_hint(msix_vec->irq, &msix_vec->mask);
+-	if (status) {
+-		ibdev_dbg(&rf->iwdev->ibdev, "ERR: ceq irq config fail\n");
+-		return status;
+-	}
+ 
+ 	msix_vec->ceq_id = ceq_id;
+ 	if (rf->sc_dev.privileged) {
+-- 
+2.47.3
+

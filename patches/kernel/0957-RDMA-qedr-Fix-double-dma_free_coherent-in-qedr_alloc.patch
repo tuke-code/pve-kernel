@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lee Jones <lee@kernel.org>
+Date: Mon, 7 Dec 2026 11:51:05 +0000
+Subject: [PATCH] RDMA/qedr: Fix double dma_free_coherent() in
+ qedr_alloc_pbl_tbl()
+
+On DMA allocation failure in qedr_alloc_pbl_tbl(), the error path frees
+each already-allocated PBL page without clearing pbl_table[i].va and
+then calls qedr_free_pbl(), which frees every non-NULL pbl_table[i].va
+entry a second time.
+
+Remove the redundant unwind loop and let qedr_free_pbl() handle partial
+allocation cleanup.
+
+Fixes: a7efd7773e31 ("qedr: Add support for PD,PKEY and CQ verbs")
+Link: https://patch.msgid.link/r/20261207115153.2995616-8-lee@kernel.org
+Closes: https://sashiko.dev/#/bug/linux-a8594891-0fb5-4f85-b152-7796d372690b
+Cc: stable@vger.kernel.org
+Signed-off-by: Lee Jones <lee@kernel.org>
+Signed-off-by: Jason Gunthorpe <jgg@nvidia.com>
+(cherry picked from commit 4b3d0b1d36e7a56e6fe2275b3f282e9462cad0d2)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/qedr/verbs.c | 4 ----
+ 1 file changed, 4 deletions(-)
+
+diff --git a/drivers/infiniband/hw/qedr/verbs.c b/drivers/infiniband/hw/qedr/verbs.c
+index 2fa9e07710d31..022f29bbbca93 100644
+--- a/drivers/infiniband/hw/qedr/verbs.c
++++ b/drivers/infiniband/hw/qedr/verbs.c
+@@ -561,10 +561,6 @@ static struct qedr_pbl *qedr_alloc_pbl_tbl(struct qedr_dev *dev,
+ 	return pbl_table;
+ 
+ err:
+-	for (i--; i >= 0; i--)
+-		dma_free_coherent(&pdev->dev, pbl_info->pbl_size,
+-				  pbl_table[i].va, pbl_table[i].pa);
+-
+ 	qedr_free_pbl(dev, pbl_info, pbl_table);
+ 
+ 	return ERR_PTR(-ENOMEM);
+-- 
+2.47.3
+

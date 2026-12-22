@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hungyu Lin <dennylin0707@gmail.com>
+Date: Sun, 15 Nov 2026 08:50:25 +0000
+Subject: [PATCH] RDMA/mlx5: Fix cntrs_max_index overflow when binding flow
+ counters
+
+counters_set_description() stores the highest counter index supplied by
+the user plus one in cntrs_max_index. Both are u32, so an index of
+U32_MAX wraps cntrs_max_index to zero, and the entries after it can only
+raise it to their own index plus one.
+
+mlx5_ib_read_counters() uses cntrs_max_index to check that every bound
+index fits in the output buffer before it runs
+
+	read_attr->counters_buff[desc[i].index] += ...
+
+With the wrapped value the check passes whatever the buffer size is, and
+the entry with index U32_MAX is added to memory almost 32 GiB past the
+start of the buffer.
+
+Reject an index of U32_MAX in counters_set_description(), so that
+cntrs_max_index is larger than every bound index.
+
+Fixes: 3b3233fbf02e ("IB/mlx5: Add flow counters binding support")
+Cc: stable@vger.kernel.org
+Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
+Link: https://patch.msgid.link/20261115085025.53203-1-dennylin0707@gmail.com
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 4583abff319acf8cbf0d7073e9c0c35cec0a1d55)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/mlx5/counters.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/infiniband/hw/mlx5/counters.c b/drivers/infiniband/hw/mlx5/counters.c
+index 5b4482dd62743..145e18a20be43 100644
+--- a/drivers/infiniband/hw/mlx5/counters.c
++++ b/drivers/infiniband/hw/mlx5/counters.c
+@@ -1042,7 +1042,8 @@ static int counters_set_description(
+ 	mcounters->ncounters = ncounters;
+ 	/* each counter entry have both description and index pair */
+ 	for (i = 0; i < ncounters; i++) {
+-		if (desc_data[i].description > IB_COUNTER_BYTES)
++		if (desc_data[i].description > IB_COUNTER_BYTES ||
++		    desc_data[i].index == U32_MAX)
+ 			return -EINVAL;
+ 
+ 		if (cntrs_max_index <= desc_data[i].index)
+-- 
+2.47.3
+

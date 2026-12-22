@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kerem KIRMACI <kerem300yt@gmail.com>
+Date: Sun, 13 Dec 2026 18:07:36 +0300
+Subject: [PATCH] ptp: Create debugfs root before registering posix clock
+
+ptp_clock_register() creates ptp->debugfs_root only after
+posix_clock_register() returns. Because posix_clock_register() exposes
+the character device via cdev_device_add() before returning, userspace
+can open /dev/ptpN before ptp->debugfs_root is initialized.
+
+When that race happens, ptp_open() reads a NULL (or concurrently written)
+ptp->debugfs_root and creates the per-reader debugfs directory directly
+at the top level of debugfs instead of under /sys/kernel/debug/ptpN/.
+
+Create ptp->debugfs_root before calling posix_clock_register(). If
+posix_clock_register() fails, put_device(&ptp->dev) already invokes
+ptp_clock_release(), which removes ptp->debugfs_root.
+
+Present since commit 403376ddb422 ("ptp: add debugfs interface to see
+applied channel masks")
+
+Cc: stable+noautosel@kernel.org # debugfs, LLM, not reproduced
+Signed-off-by: Kerem KIRMACI <kerem300yt@gmail.com>
+Link: https://patch.msgid.link/20261213150736.1791-1-kerem300yt@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit a696fc13c03aff4d17721b7583acbf982a81fdf2)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/ptp/ptp_clock.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/ptp/ptp_clock.c b/drivers/ptp/ptp_clock.c
+index f508aebbf5d43..8ab09b2ccc7da 100644
+--- a/drivers/ptp/ptp_clock.c
++++ b/drivers/ptp/ptp_clock.c
+@@ -436,6 +436,10 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
+ 	dev_set_drvdata(&ptp->dev, ptp);
+ 	dev_set_name(&ptp->dev, "ptp%d", ptp->index);
+ 
++	/* Debugfs initialization */
++	snprintf(debugfsname, sizeof(debugfsname), "ptp%d", ptp->index);
++	ptp->debugfs_root = debugfs_create_dir(debugfsname, NULL);
++
+ 	/* Create a posix clock and link it to the device. */
+ 	err = posix_clock_register(&ptp->clock, &ptp->dev);
+ 	if (err) {
+@@ -451,9 +455,6 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
+ 		return ERR_PTR(err);
+ 	}
+ 
+-	/* Debugfs initialization */
+-	snprintf(debugfsname, sizeof(debugfsname), "ptp%d", ptp->index);
+-	ptp->debugfs_root = debugfs_create_dir(debugfsname, NULL);
+ 	if (info->n_per_lp > 0 && info->perout_loopback) {
+ 		debugfs_create_file("n_perout_loopback", 0400, ptp->debugfs_root,
+ 				    ptp, &ptp_n_perout_loopback_fops);
+-- 
+2.47.3
+

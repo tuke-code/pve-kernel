@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dragos Tatulea <dtatulea@nvidia.com>
+Date: Wed, 2 Dec 2026 14:24:25 +0200
+Subject: [PATCH] net/mlx5: Detach auxiliary devices on attach failure during
+ load
+
+The device attach phase fails in mlx5_load_one_devl_locked() when
+the first device fails to attach. The error path doesn't detach
+the remaining devices that successfully attached.
+
+Fix the above condition by properly calling detach on the error
+path.
+
+This issue was found during code inspection and was not reproduced.
+
+Fixes: a925b5e309c9 ("net/mlx5: Register mlx5 devices to auxiliary virtual bus")
+Cc: stable+noautosel@kernel.org # untested fix to unlikely driver error path
+Signed-off-by: Dragos Tatulea <dtatulea@nvidia.com>
+Reviewed-by: Nimrod Oren <noren@nvidia.com>
+Signed-off-by: Tariq Toukan <tariqt@nvidia.com>
+Link: https://patch.msgid.link/20261202122425.3433355-1-tariqt@nvidia.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit a18be7d79cf7a6cfe5a83cb137a97f446d2cca4e)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/mellanox/mlx5/core/main.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/net/ethernet/mellanox/mlx5/core/main.c b/drivers/net/ethernet/mellanox/mlx5/core/main.c
+index 9d9c43505bf2f..38860a6506723 100644
+--- a/drivers/net/ethernet/mellanox/mlx5/core/main.c
++++ b/drivers/net/ethernet/mellanox/mlx5/core/main.c
+@@ -1596,6 +1596,7 @@ int mlx5_load_one_devl_locked(struct mlx5_core_dev *dev, bool recovery)
+ 	return 0;
+ 
+ err_attach:
++	mlx5_detach_device(dev, false);
+ 	clear_bit(MLX5_INTERFACE_STATE_UP, &dev->intf_state);
+ 	mlx5_unload(dev);
+ err_load:
+-- 
+2.47.3
+

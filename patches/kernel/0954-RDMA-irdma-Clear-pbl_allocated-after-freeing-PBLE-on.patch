@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lee Jones <lee@kernel.org>
+Date: Mon, 7 Dec 2026 11:51:07 +0000
+Subject: [PATCH] RDMA/irdma: Clear pbl_allocated after freeing PBLE on
+ registration error
+
+When irdma_reg_user_mr_type_mem() fails in irdma_hwreg_mr() during
+memory region re-registration, the error path frees the newly allocated
+PBLEs without clearing iwpbl->pbl_allocated.  Because the existing MR
+remains alive on re-registration failure, subsequent deregistration or
+re-registration frees the same PBLEs a second time.
+
+Reset iwpbl->pbl_allocated to false after freeing the PBLEs.
+
+Fixes: 5ac388db27c4 ("RDMA/irdma: Add support to re-register a memory region")
+Link: https://patch.msgid.link/r/20261207115153.2995616-10-lee@kernel.org
+Closes: https://sashiko.dev/#/bug/linux-45c9c298-b6b6-4d24-ab21-0b8045feb2b1
+Cc: stable@vger.kernel.org
+Signed-off-by: Lee Jones <lee@kernel.org>
+Reviewed-by: Jacob Moroni <jmoroni@google.com>
+Signed-off-by: Jason Gunthorpe <jgg@nvidia.com>
+(cherry picked from commit c6750d5eb04e6caa608afff7991eb77c9d60071c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/hw/irdma/verbs.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/infiniband/hw/irdma/verbs.c b/drivers/infiniband/hw/irdma/verbs.c
+index 989faf9804859..8211b6965d471 100644
+--- a/drivers/infiniband/hw/irdma/verbs.c
++++ b/drivers/infiniband/hw/irdma/verbs.c
+@@ -3411,8 +3411,10 @@ static int irdma_reg_user_mr_type_mem(struct irdma_mr *iwmr, int access,
+ 		irdma_free_stag(iwdev, stag);
+ 
+ free_pble:
+-	if (iwpbl->pble_alloc.level != PBLE_LEVEL_0 && iwpbl->pbl_allocated)
++	if (iwpbl->pble_alloc.level != PBLE_LEVEL_0 && iwpbl->pbl_allocated) {
+ 		irdma_free_pble(iwdev->rf->pble_rsrc, &iwpbl->pble_alloc);
++		iwpbl->pbl_allocated = false;
++	}
+ 
+ 	return err;
+ }
+-- 
+2.47.3
+

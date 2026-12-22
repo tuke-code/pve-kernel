@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alex Austin <alex.austin@amd.com>
+Date: Fri, 20 Nov 2026 08:44:04 +0000
+Subject: [PATCH] sfc: create PPS workqueue before registering phc
+
+Registering the PHC before creating the PPS workqueue leaves a small
+window for PTP_CLK_REQ_PPS to be requested and a NIC generated PPS event
+to arrive before the workqueue exists. Create the PPS workqueue before
+registering the PHC.
+
+Cc: stable+noautosel@kernel.org # theoretical, found by code inspection
+Fixes: 7c236c43b838 ("sfc: Add support for IEEE-1588 PTP")
+Signed-off-by: Alex Austin <alex.austin@amd.com>
+Reviewed-by: Andy Moreton <andy.moreton@amd.com>
+Link: https://patch.msgid.link/20261120-sfc_pps_wq_fix-v1-1-5837aeb14a4f@amd.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit cb5dd903c84369b8d02f390496a2e2cdcd0a3ad4)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/sfc/ptp.c | 32 ++++++++++++++++----------------
+ 1 file changed, 16 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/net/ethernet/sfc/ptp.c b/drivers/net/ethernet/sfc/ptp.c
+index 3c6a85b979cee..acc87341568a1 100644
+--- a/drivers/net/ethernet/sfc/ptp.c
++++ b/drivers/net/ethernet/sfc/ptp.c
+@@ -1634,26 +1634,26 @@ int efx_ptp_probe(struct efx_nic *efx, struct efx_channel *channel)
+ 
+ 	if (efx->mcdi->fn_flags &
+ 	    (1 << MC_CMD_DRV_ATTACH_EXT_OUT_FLAG_PRIMARY)) {
++		INIT_WORK(&ptp->pps_work, efx_ptp_pps_worker);
++		ptp->pps_workwq = create_singlethread_workqueue("sfc_pps");
++		if (!ptp->pps_workwq) {
++			rc = -ENOMEM;
++			goto fail3;
++		}
++
+ 		ptp->phc_clock_info = efx_phc_clock_info;
+ 		ptp->phc_clock = ptp_clock_register(&ptp->phc_clock_info,
+ 						    &efx->pci_dev->dev);
+ 		if (IS_ERR(ptp->phc_clock)) {
+ 			rc = PTR_ERR(ptp->phc_clock);
+-			goto fail3;
+-		} else if (ptp->phc_clock) {
+-			INIT_WORK(&ptp->pps_work, efx_ptp_pps_worker);
+-			ptp->pps_workwq = create_singlethread_workqueue("sfc_pps");
+-			if (!ptp->pps_workwq) {
+-				rc = -ENOMEM;
+-				goto fail4;
+-			}
++			goto fail4;
+ 		}
+ 	}
+ 	ptp->nic_ts_enabled = false;
+ 
+ 	return 0;
+ fail4:
+-	ptp_clock_unregister(efx->ptp_data->phc_clock);
++	destroy_workqueue(efx->ptp_data->pps_workwq);
+ 
+ fail3:
+ 	destroy_workqueue(efx->ptp_data->workwq);
+@@ -1703,16 +1703,16 @@ void efx_ptp_remove(struct efx_nic *efx)
+ 
+ 	cancel_work_sync(&efx->ptp_data->work);
+ 	cancel_delayed_work_sync(&efx->ptp_data->cleanup_work);
+-	if (efx->ptp_data->pps_workwq)
++	if (efx->ptp_data->pps_workwq) {
+ 		cancel_work_sync(&efx->ptp_data->pps_work);
+-
+-	skb_queue_purge(&efx->ptp_data->rxq);
+-	skb_queue_purge(&efx->ptp_data->txq);
+-
+-	if (efx->ptp_data->phc_clock) {
+ 		destroy_workqueue(efx->ptp_data->pps_workwq);
++	}
++
++	skb_queue_purge(&efx->ptp_data->rxq);
++	skb_queue_purge(&efx->ptp_data->txq);
++
++	if (efx->ptp_data->phc_clock)
+ 		ptp_clock_unregister(efx->ptp_data->phc_clock);
+-	}
+ 
+ 	destroy_workqueue(efx->ptp_data->workwq);
+ 
+-- 
+2.47.3
+

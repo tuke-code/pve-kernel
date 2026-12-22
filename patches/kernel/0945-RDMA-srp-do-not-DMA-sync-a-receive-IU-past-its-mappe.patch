@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yehyeong Lee <yhlee@isslab.korea.ac.kr>
+Date: Mon, 2 Nov 2026 15:19:38 +0900
+Subject: [PATCH] RDMA/srp: do not DMA-sync a receive IU past its mapped length
+
+srp_recv_done() syncs the receive IU with ch->max_ti_iu_len, but the IU
+was mapped with iu->size.  Those are the same value only until the first
+reconnect.  srp_cm_rep_handler() takes ch->max_ti_iu_len from every
+SRP_LOGIN_RSP while it allocates the receive ring only when there is none,
+and srp_rport_reconnect() keeps the ring across a reconnect, so a target
+that reports a larger max_ti_iu_len the second time around makes both
+ib_dma_sync_single_for_cpu() and ib_dma_sync_single_for_device() run past
+the end of the mapping, which breaks the DMA API rules.
+
+The HCA itself cannot overrun the buffer, because srp_post_recv() posts
+iu->size, so sync the length that was actually mapped.
+
+Suggested-by: Bart Van Assche <bvanassche@acm.org>
+Fixes: aef9ec39c47f ("IB: Add SCSI RDMA Protocol (SRP) initiator")
+Cc: stable@vger.kernel.org
+Signed-off-by: Yehyeong Lee <yhlee@isslab.korea.ac.kr>
+Link: https://patch.msgid.link/20261102061938.617371-3-yhlee@isslab.korea.ac.kr
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 915fb85a378e02f22c9bc3c9c9166582d276629e)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/ulp/srp/ib_srp.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/infiniband/ulp/srp/ib_srp.c b/drivers/infiniband/ulp/srp/ib_srp.c
+index 11c1bc260c5c1..52c7c947b31a8 100644
+--- a/drivers/infiniband/ulp/srp/ib_srp.c
++++ b/drivers/infiniband/ulp/srp/ib_srp.c
+@@ -2105,7 +2105,7 @@ static void srp_recv_done(struct ib_cq *cq, struct ib_wc *wc)
+ 		return;
+ 	}
+ 
+-	ib_dma_sync_single_for_cpu(dev, iu->dma, ch->max_ti_iu_len,
++	ib_dma_sync_single_for_cpu(dev, iu->dma, iu->size,
+ 				   DMA_FROM_DEVICE);
+ 
+ 	opcode = *(u8 *) iu->buf;
+@@ -2142,7 +2142,7 @@ static void srp_recv_done(struct ib_cq *cq, struct ib_wc *wc)
+ 		break;
+ 	}
+ 
+-	ib_dma_sync_single_for_device(dev, iu->dma, ch->max_ti_iu_len,
++	ib_dma_sync_single_for_device(dev, iu->dma, iu->size,
+ 				      DMA_FROM_DEVICE);
+ 
+ 	res = srp_post_recv(ch, iu);
+-- 
+2.47.3
+

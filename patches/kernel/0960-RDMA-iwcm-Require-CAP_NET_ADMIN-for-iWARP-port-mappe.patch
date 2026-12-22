@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Suyuan Wang <stevewong@hust.edu.cn>
+Date: Tue, 17 Nov 2026 14:11:13 +0000
+Subject: [PATCH] RDMA/iwcm: Require CAP_NET_ADMIN for iWARP port mapper
+ netlink messages
+
+The RDMA_NL_IWCM callbacks process replies and notifications from the
+port mapper daemon, iwpmd, but none of them sets RDMA_NL_ADMIN_PERM:
+
+    [RDMA_NL_IWPM_REG_PID] = {.dump = iwpm_register_pid_cb},
+    [RDMA_NL_IWPM_ADD_MAPPING] = {.dump = iwpm_add_mapping_cb},
+    ...
+
+so rdma_nl_rcv_msg() accepts them from any process in init_net.
+
+iwpm_hello_cb() and iwpm_mapping_info_cb() set iwpm_user_pid to the
+sender's port ID and mark the client IWPM_REG_INCOMPL, without matching
+any pending kernel request. An unprivileged process can thus make
+itself the daemon that the kernel sends port mapper requests to. The
+mapping replies are matched against the request they answer, but
+nothing checks that the sender is the port mapper, and the address a
+matching reply carries is the one iw_cm_map() uses.
+
+Set RDMA_NL_ADMIN_PERM on all iwcm callbacks, so the RDMA netlink
+dispatcher requires CAP_NET_ADMIN before invoking them. This matches
+the RDMA_NL_LS response handlers, which already require it, and iwpmd
+runs as root.
+
+Found with a static analysis tool and checked by hand.
+
+Fixes: b493d91d333e ("iwcm: common code for port mapper")
+Cc: stable@vger.kernel.org
+Co-developed-by: Kaixuan Li <kaixuan.li@ntu.edu.sg>
+Signed-off-by: Kaixuan Li <kaixuan.li@ntu.edu.sg>
+Signed-off-by: Suyuan Wang <stevewong@hust.edu.cn>
+Link: https://patch.msgid.link/20261117-iwpm-perm-v1-1-11f1b87d6fb3@gmail.com
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 13fe248d139ace1857a5cca8e9f1772a8b663c4c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/core/iwcm.c | 40 +++++++++++++++++++++++++++-------
+ 1 file changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/infiniband/core/iwcm.c b/drivers/infiniband/core/iwcm.c
+index 9761d9365ffda..216570bb9903c 100644
+--- a/drivers/infiniband/core/iwcm.c
++++ b/drivers/infiniband/core/iwcm.c
+@@ -81,14 +81,38 @@ const char *__attribute_const__ iwcm_reject_msg(int reason)
+ EXPORT_SYMBOL(iwcm_reject_msg);
+ 
+ static struct rdma_nl_cbs iwcm_nl_cb_table[RDMA_NL_IWPM_NUM_OPS] = {
+-	[RDMA_NL_IWPM_REG_PID] = {.dump = iwpm_register_pid_cb},
+-	[RDMA_NL_IWPM_ADD_MAPPING] = {.dump = iwpm_add_mapping_cb},
+-	[RDMA_NL_IWPM_QUERY_MAPPING] = {.dump = iwpm_add_and_query_mapping_cb},
+-	[RDMA_NL_IWPM_REMOTE_INFO] = {.dump = iwpm_remote_info_cb},
+-	[RDMA_NL_IWPM_HANDLE_ERR] = {.dump = iwpm_mapping_error_cb},
+-	[RDMA_NL_IWPM_MAPINFO] = {.dump = iwpm_mapping_info_cb},
+-	[RDMA_NL_IWPM_MAPINFO_NUM] = {.dump = iwpm_ack_mapping_info_cb},
+-	[RDMA_NL_IWPM_HELLO] = {.dump = iwpm_hello_cb}
++	[RDMA_NL_IWPM_REG_PID] = {
++		.dump = iwpm_register_pid_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_ADD_MAPPING] = {
++		.dump = iwpm_add_mapping_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_QUERY_MAPPING] = {
++		.dump = iwpm_add_and_query_mapping_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_REMOTE_INFO] = {
++		.dump = iwpm_remote_info_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_HANDLE_ERR] = {
++		.dump = iwpm_mapping_error_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_MAPINFO] = {
++		.dump = iwpm_mapping_info_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_MAPINFO_NUM] = {
++		.dump = iwpm_ack_mapping_info_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
++	[RDMA_NL_IWPM_HELLO] = {
++		.dump = iwpm_hello_cb,
++		.flags = RDMA_NL_ADMIN_PERM,
++	},
+ };
+ 
+ static struct workqueue_struct *iwcm_wq;
+-- 
+2.47.3
+

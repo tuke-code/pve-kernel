@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mahanta Jambigi <mjambigi@linux.ibm.com>
+Date: Tue, 15 Dec 2026 16:40:20 +0530
+Subject: [PATCH] RDMA/uverbs: fix WQ lookup leak in modify_wq error paths
+
+ib_uverbs_ex_modify_wq() takes a reference on the WQ with
+uobj_get_obj_read(), but an out-of-range curr_wq_state or wq_state
+returns -EINVAL without dropping it. The leaked reference keeps the WQ
+use count elevated, so a later destroy_wq fails with -EBUSY, and at file
+close WARN_ON(uverbs_try_lock_object()) in the ufile cleanup path trips.
+
+The bug is reachable only on mlx4, mlx5 and mana, the drivers that
+implement modify_wq. This was found by code inspection, not from a
+reported crash; reproduced on mlx5, where destroy_wq returns -EBUSY
+before the change and succeeds after it.
+
+Validate both states before the lookup so the reference is only taken
+for a valid request.
+
+Fixes: f97442887275 ("RDMA/core: Sanitize WQ state received from the userspace")
+Cc: stable@vger.kernel.org
+Signed-off-by: Mahanta Jambigi <mjambigi@linux.ibm.com>
+Link: https://patch.msgid.link/20261215111019.27806-2-mjambigi@linux.ibm.com
+Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 7fcbcb42ffa924831e7f16ef40043ba65e0d6eae)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/infiniband/core/uverbs_cmd.c | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/infiniband/core/uverbs_cmd.c b/drivers/infiniband/core/uverbs_cmd.c
+index 8d6d12fbaa515..e48d56a083030 100644
+--- a/drivers/infiniband/core/uverbs_cmd.c
++++ b/drivers/infiniband/core/uverbs_cmd.c
+@@ -3037,6 +3037,11 @@ static int ib_uverbs_ex_modify_wq(struct uverbs_attr_bundle *attrs)
+ 	if (cmd.attr_mask > (IB_WQ_STATE | IB_WQ_CUR_STATE | IB_WQ_FLAGS))
+ 		return -EINVAL;
+ 
++	if ((cmd.attr_mask & IB_WQ_CUR_STATE &&
++	     cmd.curr_wq_state > IB_WQS_ERR) ||
++	    (cmd.attr_mask & IB_WQ_STATE && cmd.wq_state > IB_WQS_ERR))
++		return -EINVAL;
++
+ 	wq = uobj_get_obj_read(wq, UVERBS_OBJECT_WQ, cmd.wq_handle, attrs);
+ 	if (IS_ERR(wq))
+ 		return PTR_ERR(wq);
+@@ -3047,18 +3052,12 @@ static int ib_uverbs_ex_modify_wq(struct uverbs_attr_bundle *attrs)
+ 	}
+ 
+ 	if (cmd.attr_mask & IB_WQ_CUR_STATE) {
+-		if (cmd.curr_wq_state > IB_WQS_ERR)
+-			return -EINVAL;
+-
+ 		wq_attr.curr_wq_state = cmd.curr_wq_state;
+ 	} else {
+ 		wq_attr.curr_wq_state = wq->state;
+ 	}
+ 
+ 	if (cmd.attr_mask & IB_WQ_STATE) {
+-		if (cmd.wq_state > IB_WQS_ERR)
+-			return -EINVAL;
+-
+ 		wq_attr.wq_state = cmd.wq_state;
+ 	} else {
+ 		wq_attr.wq_state = wq_attr.curr_wq_state;
+-- 
+2.47.3
+

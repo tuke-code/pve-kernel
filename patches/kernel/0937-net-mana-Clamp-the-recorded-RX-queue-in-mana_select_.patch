@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jon Maxwell <jmaxwell37@gmail.com>
+Date: Mon, 14 Dec 2026 10:28:27 +1100
+Subject: [PATCH] net: mana: Clamp the recorded RX queue in mana_select_queue()
+
+mana_select_queue() falls back to the RX queue recorded in the skb when
+the socket-cached TX queue is unusable:
+
+	txq = sk_tx_queue_get(skb->sk);
+
+	if (txq < 0 || skb->ooo_okay || txq >= ndev->real_num_tx_queues) {
+		if (skb_rx_queue_recorded(skb))
+			txq = skb_get_rx_queue(skb);
+		else
+			txq = mana_get_tx_queue(ndev, skb, txq);
+	}
+
+	return txq;
+
+The bounds check only decides whether the socket-cached value has to be
+recomputed; it does not validate the value that is returned.  The
+recorded RX queue belongs to whichever device the skb was received on,
+so when a packet is forwarded from an interface with more queues than
+the MANA port has, an out of range index is returned and
+netdev_core_pick_tx() complains:
+
+  enPX selects TX queue 43, but real number of TX queues is 32
+  enPX selects TX queue 42, but real number of TX queues is 32
+  enPX selects TX queue 33, but real number of TX queues is 32
+
+netdev_cap_txqueue() then forces every one of those packets onto TX
+queue 0, so besides the log spam all affected flows collapse onto a
+single queue.
+
+This is easy to hit when traffic is forwarded out of a MANA port.
+Other devices may size their queues differently and end up with more
+TX queues than the MANA port has, so the index recorded on receive is
+out of range by the time it reaches the MANA transmit path.
+
+Wrap the queue into range, the same thing the generic path does in
+skb_tx_hash() and that mlx5e_txq_to_ch_ix() does for mlx5e.  A single
+subtraction is not enough: the recorded index can be an arbitrary
+multiple of real_num_tx_queues, so use a modulo and keep it off the
+fast path with an unlikely() check.  Read real_num_tx_queues once while
+at it, so that all the tests agree on one value even if the queue count
+is changed concurrently.
+
+Guard the modulo by returning early whenever fewer than two TX queues
+are visible, rather than only on the existing == 1 case.  A torn down
+port can race the transmit path and report no queues at all, and a
+modulo by zero there is a divide error rather than merely a bad queue
+index.  Returning queue 0 matches what the single queue case already
+does.
+
+Clamp after the whole block rather than only in the recorded-queue arm,
+because mana_get_tx_queue() is not bounded either.
+
+Fixes: ca9c54d2d6a5 ("net: mana: Add a driver for Microsoft Azure Network Adapter (MANA)")
+Cc: stable@vger.kernel.org
+Signed-off-by: Jon Maxwell <jmaxwell37@gmail.com>
+Link: https://patch.msgid.link/20261213232829.3313276-1-jmaxwell37@gmail.com
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+(cherry picked from commit 48a871a505d87c116a7b9d88d74b9b0cf4e9280a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/microsoft/mana/mana_en.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/microsoft/mana/mana_en.c b/drivers/net/ethernet/microsoft/mana/mana_en.c
+index 5e949b127e7ef..4f998b0a6a87a 100644
+--- a/drivers/net/ethernet/microsoft/mana/mana_en.c
++++ b/drivers/net/ethernet/microsoft/mana/mana_en.c
+@@ -658,20 +658,32 @@ static int mana_get_tx_queue(struct net_device *ndev, struct sk_buff *skb,
+ static u16 mana_select_queue(struct net_device *ndev, struct sk_buff *skb,
+ 			     struct net_device *sb_dev)
+ {
++	int num_txq = READ_ONCE(ndev->real_num_tx_queues);
+ 	int txq;
+ 
+-	if (ndev->real_num_tx_queues == 1)
++	/* Also catches a torn down port reporting no queues at all,
++	 * which would make the modulo below divide by zero.
++	 */
++	if (num_txq < 2)
+ 		return 0;
+ 
+ 	txq = sk_tx_queue_get(skb->sk);
+ 
+-	if (txq < 0 || skb->ooo_okay || txq >= ndev->real_num_tx_queues) {
++	if (txq < 0 || skb->ooo_okay || txq >= num_txq) {
+ 		if (skb_rx_queue_recorded(skb))
+ 			txq = skb_get_rx_queue(skb);
+ 		else
+ 			txq = mana_get_tx_queue(ndev, skb, txq);
+ 	}
+ 
++	/* The queue was recorded by another device, which may
++	 * have many more queues than this port, so wrap it
++	 * into range like skb_tx_hash() does. Also take ethtool
++	 * txq changes into account.
++	 */
++	if (unlikely(txq >= num_txq))
++		txq %= num_txq;
++
+ 	return txq;
+ }
+ 
+-- 
+2.47.3
+

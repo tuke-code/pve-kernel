@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ziheng Wei <zihengw03@163.com>
+Date: Thu, 3 Dec 2026 22:40:11 +0800
+Subject: [PATCH] mlxsw: spectrum_switchdev: fix wrong list member in flood
+ rollback
+
+mlxsw_sp_bridge_vlans_flood_set() walks bridge_vlan->port_vlan_list via
+mlxsw_sp_port_vlan->bridge_vlan_node, but its err_fid_flood_set rollback
+path instead uses the list member in
+list_for_each_entry_continue_reverse().
+
+Because mlxsw_sp_port_vlan->list links the entry onto
+mlxsw_sp_port->vlans_list rather than bridge_vlan->port_vlan_list, an
+error from mlxsw_sp_fid_flood_set() causes rollback to walk unrelated
+VLANs on the failing port, never match &bridge_vlan->port_vlan_list, and
+treat &mlxsw_sp_port->vlans_list as a struct mlxsw_sp_port_vlan entry,
+leading to an out-of-bounds pointer dereference (kernel oops) or an
+infinite loop.
+
+Use bridge_vlan_node so rollback computes the proper container address
+and walks the same list as the forward loop.
+
+Found by LLM-assisted static analysis. Compile-tested on x86_64 with
+CONFIG_MLXSW_SPECTRUM=m; no hardware test.
+
+Fixes: a6f43b1dad80 ("mlxsw: spectrum_switchdev: Simplify mlxsw_sp_port_mc_disabled_set()")
+Cc: stable+noautosel@kernel.org # unlikely error path, untested LLM fix
+Signed-off-by: Ziheng Wei <zihengw03@163.com>
+Reviewed-by: Petr Machata <petrm@nvidia.com>
+Link: https://patch.msgid.link/20261203144011.1711984-1-zihengw03@163.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 8bba74c28c7d7d9b5d677103a2d283ce7e2b6f5a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/mellanox/mlxsw/spectrum_switchdev.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/mellanox/mlxsw/spectrum_switchdev.c b/drivers/net/ethernet/mellanox/mlxsw/spectrum_switchdev.c
+index fe45e533a4b2e..561f1a75b805f 100644
+--- a/drivers/net/ethernet/mellanox/mlxsw/spectrum_switchdev.c
++++ b/drivers/net/ethernet/mellanox/mlxsw/spectrum_switchdev.c
+@@ -787,7 +787,7 @@ mlxsw_sp_bridge_vlans_flood_set(struct mlxsw_sp_bridge_vlan *bridge_vlan,
+ err_fid_flood_set:
+ 	list_for_each_entry_continue_reverse(mlxsw_sp_port_vlan,
+ 					     &bridge_vlan->port_vlan_list,
+-					     list) {
++					     bridge_vlan_node) {
+ 		u16 local_port = mlxsw_sp_port_vlan->mlxsw_sp_port->local_port;
+ 
+ 		mlxsw_sp_fid_flood_set(mlxsw_sp_port_vlan->fid, packet_type,
+-- 
+2.47.3
+

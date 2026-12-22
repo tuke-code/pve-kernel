@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hongyu Guo <guohongyu@cmss.chinamobile.com>
+Date: Thu, 26 Nov 2026 17:26:27 +0800
+Subject: [PATCH] idpf: fix vport_id used as array index in MAC filter async
+ handler
+
+idpf_mac_filter_async_handler() looks up the vport with
+idpf_vid_to_vport(), but then indexes adapter->vport_config[] with
+the raw vport_id from the message instead of using the vport it
+just found.  vport_id is a device-assigned 32-bit number and is
+not limited to num_max_vports, so vport_config[vport_id] can read
+past the end of the array.  Use vport->idx, the array index the
+rest of the driver uses.
+
+During driver removal the vports are freed before the mailbox
+work is cancelled, so this handler can still run while a vport it
+looks up is being freed.  Return early if IDPF_REMOVE_IN_PROG is
+set.
+
+The filter removal loop in the same handler also leaks: it does
+list_del() without kfree(), and if the response lists the same MAC
+more than once it deletes the same entry twice.  Free the filter
+and break out of the inner loop once it is removed.
+
+Cc: stable+noautosel@kernel.org # LLM report + LLM fix, untested
+Fixes: 41252855df77 ("idpf: add async_handler for MAC filter messages")
+Signed-off-by: Hongyu Guo <guohongyu@cmss.chinamobile.com>
+Acked-by: Przemek Kitszel <przemyslaw.kitszel@intel.com>
+Link: https://patch.msgid.link/20261126092627.255454-1-guohongyu@cmss.chinamobile.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit e1fcbdc19059a21c7c47f427b6516803c00878bb)
+[TL: return 0 for int-returning idpf_mac_filter_async_handler() on 7.0]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/ethernet/intel/idpf/idpf_virtchnl.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/intel/idpf/idpf_virtchnl.c b/drivers/net/ethernet/intel/idpf/idpf_virtchnl.c
+index cc2d8a2b0aa31..41ea7048ab0d4 100644
+--- a/drivers/net/ethernet/intel/idpf/idpf_virtchnl.c
++++ b/drivers/net/ethernet/intel/idpf/idpf_virtchnl.c
+@@ -4251,6 +4251,10 @@ static int idpf_mac_filter_async_handler(struct idpf_adapter *adapter,
+ 	if (!ctlq_msg->cookie.mbx.chnl_retval)
+ 		return 0;
+ 
++	/* vports are freed during removal, before this work is cancelled */
++	if (test_bit(IDPF_REMOVE_IN_PROG, adapter->flags))
++		return 0;
++
+ 	/* make sure at least struct is there */
+ 	if (xn->reply_sz < sizeof(*ma_list))
+ 		goto invalid_payload;
+@@ -4266,7 +4270,7 @@ static int idpf_mac_filter_async_handler(struct idpf_adapter *adapter,
+ 	if (!vport)
+ 		goto invalid_payload;
+ 
+-	vport_config = adapter->vport_config[le32_to_cpu(ma_list->vport_id)];
++	vport_config = adapter->vport_config[vport->idx];
+ 	ma_list_head = &vport_config->user_config.mac_filter_list;
+ 
+ 	/* We can't do much to reconcile bad filters at this point, however we
+@@ -4276,8 +4280,11 @@ static int idpf_mac_filter_async_handler(struct idpf_adapter *adapter,
+ 	spin_lock_bh(&vport_config->mac_filter_list_lock);
+ 	list_for_each_entry_safe(f, tmp, ma_list_head, list)
+ 		for (i = 0; i < num_entries; i++)
+-			if (ether_addr_equal(mac_addr[i].addr, f->macaddr))
++			if (ether_addr_equal(mac_addr[i].addr, f->macaddr)) {
+ 				list_del(&f->list);
++				kfree(f);
++				break;
++			}
+ 	spin_unlock_bh(&vport_config->mac_filter_list_lock);
+ 	dev_err_ratelimited(&adapter->pdev->dev, "Received error sending MAC filter request (op %d)\n",
+ 			    xn->vc_op);
+-- 
+2.47.3
+
