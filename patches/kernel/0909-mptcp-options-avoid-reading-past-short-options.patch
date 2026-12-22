@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Matthieu Baerts (NGI0)" <matttbe@kernel.org>
+Date: Tue, 15 Dec 2026 17:47:06 +0100
+Subject: [PATCH] mptcp: options: avoid reading past short options
+
+An MPTCP option contains at least the kind, the length, and the subtype.
+With a shorter option, the subtype -- and for a DSS, the flags -- were
+read from the next option, or after the TCP options, possibly past the
+end of the packet.
+
+These bytes only steered the parsing until the option got ignored due to
+its size: no other consequences than reading outside the option. Still,
+better to address it to silent harmless reports from KMSAN and other
+tools, especially if a remote could trigger it.
+
+This issue has been found by AI code review agents (Sashiko and
+Clashiko), while reviewing a patch adding a counter for invalid options.
+It has been confirmed by sending a SYN with a 2-byte MPTCP option
+followed by a TFO one (1e 02 22 02), with the debug messages of the
+MPTCP options parsing enabled:
+
+  MPTCP: DSS
+  MPTCP: data_fin=0 dsn64=0 use_map=0 ack64=1 use_ack=0
+
+Fixes: eda7acddf808 ("mptcp: Handle MPTCP TCP options")
+Cc: stable@vger.kernel.org
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261215-net-mptcp-misc-fixes-7-5-rc0-v1-1-39063154cdfb@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit eacf9e7b9b0f6f7ba2d9b5c7b245b19e21c3a609)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/mptcp/options.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/net/mptcp/options.c b/net/mptcp/options.c
+index 2504657117560..4ecab84b631fc 100644
+--- a/net/mptcp/options.c
++++ b/net/mptcp/options.c
+@@ -24,13 +24,18 @@ static void mptcp_parse_option(const struct sk_buff *skb,
+ 			       const unsigned char *ptr, int opsize,
+ 			       struct mptcp_options_received *mp_opt)
+ {
+-	u8 subtype = *ptr >> 4;
+ 	int expected_opsize;
+ 	u16 subopt;
++	u8 subtype;
+ 	u8 version;
+ 	u8 flags;
+ 	u8 i;
+ 
++	/* too short to contain the subtype */
++	if (opsize < 3)
++		return;
++
++	subtype = *ptr >> 4;
+ 	switch (subtype) {
+ 	case MPTCPOPT_MP_CAPABLE:
+ 		/* strict size checking */
+@@ -178,6 +183,9 @@ static void mptcp_parse_option(const struct sk_buff *skb,
+ 					    OPTION_MPTCP_FAIL)) != 0)
+ 			break;
+ 
++		if (opsize < TCPOLEN_MPTCP_DSS_BASE)
++			break;
++
+ 		pr_debug("DSS\n");
+ 		ptr++;
+ 
+-- 
+2.47.3
+

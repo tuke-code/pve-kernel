@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anant Garg <anantxgarg@gmail.com>
+Date: Thu, 10 Dec 2026 17:59:37 +0530
+Subject: [PATCH] net/tls: publish offload state inside device_offload_lock
+
+NETDEV_DOWN can see an attached context before TLS_HW or the TX
+validator is published. It can skip tls_dev_del(), and TX setup can
+overwrite the fallback.
+
+Publish the mode and validator under device_offload_lock. Give each
+mode its own byte so concurrent software setup or option changes
+cannot touch the other mode's storage. Use release/acquire for the
+lockless RX offload check.
+
+Found during an LLM-assisted audit and checked by manual inspection.
+
+Fixes: 3544c98acd09 ("net/tls: narrow down the critical area of device_offload_lock")
+Fixes: 4799ac81e52a ("tls: Add rx inline crypto offload")
+Fixes: c55dcdd435aa ("net/tls: Fix use-after-free after the TLS device goes down and up")
+Cc: stable@vger.kernel.org
+Signed-off-by: Anant Garg <anantxgarg@gmail.com>
+Link: https://patch.msgid.link/20261210122938.75109-3-anantxgarg@gmail.com
+Reviewed-by: Simon Horman <horms@kernel.org>
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+(cherry picked from commit 4216ea8b13a80f331f4ee57abd7780b8f864f461)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ include/net/tls.h    | 11 ++++++-----
+ net/tls/tls_device.c | 11 +++++++----
+ net/tls/tls_main.c   | 34 ++++++++++++++--------------------
+ 3 files changed, 27 insertions(+), 29 deletions(-)
+
+diff --git a/include/net/tls.h b/include/net/tls.h
+index 42974bfac8d43..0423b6385f0b2 100644
+--- a/include/net/tls.h
++++ b/include/net/tls.h
+@@ -225,10 +225,8 @@ struct tls_context {
+ 	/* read-only cache line */
+ 	struct tls_prot_info prot_info;
+ 
+-	u8 tx_conf:3;
+-	u8 rx_conf:3;
+-	u8 zerocopy_sendfile:1;
+-	u8 rx_no_pad:1;
++	u8 tx_conf;
++	u8 rx_conf;
+ 	u16 tx_max_payload_len;
+ 
+ 	int (*push_pending_record)(struct sock *sk, int flags);
+@@ -248,6 +246,8 @@ struct tls_context {
+ 
+ 	bool splicing_pages;
+ 	bool pending_open_record_frags;
++	bool zerocopy_sendfile;
++	bool rx_no_pad;
+ 
+ 	struct mutex tx_lock; /* protects partially_sent_* fields and
+ 			       * per-type TX fields
+@@ -507,7 +507,8 @@ static inline bool tls_is_sk_rx_device_offloaded(struct sock *sk)
+ 	if (!sk_fullsock(sk) ||
+ 	    smp_load_acquire(&sk->sk_destruct) != tls_device_sk_destruct)
+ 		return false;
+-	return tls_get_ctx(sk)->rx_conf == TLS_HW;
++	/* Pairs with RX mode publication in tls_set_device_offload_rx(). */
++	return smp_load_acquire(&tls_get_ctx(sk)->rx_conf) == TLS_HW;
+ }
+ #endif
+ #endif /* _TLS_OFFLOAD_H */
+diff --git a/net/tls/tls_device.c b/net/tls/tls_device.c
+index 7ca5907a8479f..e55e45117e472 100644
+--- a/net/tls/tls_device.c
++++ b/net/tls/tls_device.c
+@@ -1194,14 +1194,15 @@ int tls_set_device_offload(struct sock *sk)
+ 	if (rc)
+ 		goto release_lock;
+ 
++	WRITE_ONCE(ctx->tx_conf, TLS_HW);
+ 	tls_device_attach(ctx, sk, netdev);
+-	up_read(&device_offload_lock);
+-
+ 	/* following this assignment tls_is_skb_tx_device_offloaded
+ 	 * will return true and the context might be accessed
+ 	 * by the netdev's xmit function.
+ 	 */
+ 	smp_store_release(&sk->sk_validate_xmit_skb, tls_validate_xmit_skb);
++	up_read(&device_offload_lock);
++
+ 	dev_put(netdev);
+ 
+ 	return 0;
+@@ -1281,6 +1282,8 @@ int tls_set_device_offload_rx(struct sock *sk, struct tls_context *ctx)
+ 	if (rc)
+ 		goto free_sw_resources;
+ 
++	/* Publish the RX driver context to tls_is_sk_rx_device_offloaded(). */
++	smp_store_release(&ctx->rx_conf, TLS_HW);
+ 	tls_device_attach(ctx, sk, netdev);
+ 	up_read(&device_offload_lock);
+ 
+@@ -1372,10 +1375,10 @@ static int tls_device_down(struct net_device *netdev)
+ 		synchronize_net();
+ 
+ 		/* Release the offload context on the driver side. */
+-		if (ctx->tx_conf == TLS_HW)
++		if (READ_ONCE(ctx->tx_conf) == TLS_HW)
+ 			netdev->tlsdev_ops->tls_dev_del(netdev, ctx,
+ 							TLS_OFFLOAD_CTX_DIR_TX);
+-		if (ctx->rx_conf == TLS_HW &&
++		if (READ_ONCE(ctx->rx_conf) == TLS_HW &&
+ 		    !test_bit(TLS_RX_DEV_CLOSED, &ctx->flags))
+ 			netdev->tlsdev_ops->tls_dev_del(netdev, ctx,
+ 							TLS_OFFLOAD_CTX_DIR_RX);
+diff --git a/net/tls/tls_main.c b/net/tls/tls_main.c
+index 627f5d826c70e..2f4021ae9b3e4 100644
+--- a/net/tls/tls_main.c
++++ b/net/tls/tls_main.c
+@@ -642,7 +642,6 @@ static int do_tls_setsockopt_conf(struct sock *sk, sockptr_t optval,
+ 	union tls_crypto_context tmp = {};
+ 	bool update = false;
+ 	int rc = 0;
+-	int conf;
+ 
+ 	/* TLS and sockmap are mutually exclusive. A socket already in a
+ 	 * sockmap (i.e. with a psock attached) cannot be upgraded to TLS.
+@@ -722,7 +721,6 @@ static int do_tls_setsockopt_conf(struct sock *sk, sockptr_t optval,
+ 
+ 	if (tx) {
+ 		rc = tls_set_device_offload(sk);
+-		conf = TLS_HW;
+ 		if (!rc) {
+ 			TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSTXDEVICE);
+ 			TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSCURRTXDEVICE);
+@@ -738,11 +736,10 @@ static int do_tls_setsockopt_conf(struct sock *sk, sockptr_t optval,
+ 				TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSTXSW);
+ 				TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSCURRTXSW);
+ 			}
+-			conf = TLS_SW;
++			WRITE_ONCE(ctx->tx_conf, TLS_SW);
+ 		}
+ 	} else {
+ 		rc = tls_set_device_offload_rx(sk, ctx);
+-		conf = TLS_HW;
+ 		if (!rc) {
+ 			TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSRXDEVICE);
+ 			TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSCURRRXDEVICE);
+@@ -758,16 +755,12 @@ static int do_tls_setsockopt_conf(struct sock *sk, sockptr_t optval,
+ 				TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSRXSW);
+ 				TLS_INC_STATS(sock_net(sk), LINUX_MIB_TLSCURRRXSW);
+ 			}
+-			conf = TLS_SW;
++			WRITE_ONCE(ctx->rx_conf, TLS_SW);
+ 		}
+ 		if (!update)
+ 			tls_sw_strparser_arm(sk, ctx);
+ 	}
+ 
+-	if (tx)
+-		ctx->tx_conf = conf;
+-	else
+-		ctx->rx_conf = conf;
+ 	update_sk_prot(sk, ctx);
+ 
+ 	if (update)
+@@ -807,7 +800,7 @@ static int do_tls_setsockopt_tx_zc(struct sock *sk, sockptr_t optval,
+ 	if (value > 1)
+ 		return -EINVAL;
+ 
+-	ctx->zerocopy_sendfile = value;
++	WRITE_ONCE(ctx->zerocopy_sendfile, value);
+ 
+ 	return 0;
+ }
+@@ -835,7 +828,7 @@ static int do_tls_setsockopt_no_pad(struct sock *sk, sockptr_t optval,
+ 	lock_sock(sk);
+ 	rc = -EINVAL;
+ 	if (ctx->rx_conf == TLS_SW || ctx->rx_conf == TLS_HW) {
+-		ctx->rx_no_pad = val;
++		WRITE_ONCE(ctx->rx_no_pad, val);
+ 		tls_update_rx_zc_capable(ctx);
+ 		rc = 0;
+ 	}
+@@ -1104,8 +1097,8 @@ static int tls_init(struct sock *sk)
+ 		goto out;
+ 	}
+ 
+-	ctx->tx_conf = TLS_BASE;
+-	ctx->rx_conf = TLS_BASE;
++	WRITE_ONCE(ctx->tx_conf, TLS_BASE);
++	WRITE_ONCE(ctx->rx_conf, TLS_BASE);
+ 	ctx->tx_max_payload_len = TLS_MAX_PAYLOAD_SIZE;
+ 	update_sk_prot(sk, ctx);
+ out:
+@@ -1131,10 +1124,8 @@ static void tls_update(struct sock *sk, struct proto *p,
+ 	}
+ }
+ 
+-static u16 tls_user_config(struct tls_context *ctx, bool tx)
++static u16 tls_user_config(u8 config)
+ {
+-	u16 config = tx ? ctx->tx_conf : ctx->rx_conf;
+-
+ 	switch (config) {
+ 	case TLS_BASE:
+ 		return TLS_CONF_BASE;
+@@ -1153,6 +1144,7 @@ static int tls_get_info(struct sock *sk, struct sk_buff *skb, bool net_admin)
+ 	u16 version, cipher_type;
+ 	struct tls_context *ctx;
+ 	struct nlattr *start;
++	u8 tx_conf, rx_conf;
+ 	int err;
+ 
+ 	start = nla_nest_start_noflag(skb, INET_ULP_INFO_TLS);
+@@ -1177,20 +1169,22 @@ static int tls_get_info(struct sock *sk, struct sk_buff *skb, bool net_admin)
+ 		if (err)
+ 			goto nla_failure;
+ 	}
+-	err = nla_put_u16(skb, TLS_INFO_TXCONF, tls_user_config(ctx, true));
++	tx_conf = READ_ONCE(ctx->tx_conf);
++	rx_conf = READ_ONCE(ctx->rx_conf);
++	err = nla_put_u16(skb, TLS_INFO_TXCONF, tls_user_config(tx_conf));
+ 	if (err)
+ 		goto nla_failure;
+ 
+-	err = nla_put_u16(skb, TLS_INFO_RXCONF, tls_user_config(ctx, false));
++	err = nla_put_u16(skb, TLS_INFO_RXCONF, tls_user_config(rx_conf));
+ 	if (err)
+ 		goto nla_failure;
+ 
+-	if (ctx->tx_conf == TLS_HW && ctx->zerocopy_sendfile) {
++	if (tx_conf == TLS_HW && READ_ONCE(ctx->zerocopy_sendfile)) {
+ 		err = nla_put_flag(skb, TLS_INFO_ZC_RO_TX);
+ 		if (err)
+ 			goto nla_failure;
+ 	}
+-	if (ctx->rx_no_pad) {
++	if (READ_ONCE(ctx->rx_no_pad)) {
+ 		err = nla_put_flag(skb, TLS_INFO_RX_NO_PAD);
+ 		if (err)
+ 			goto nla_failure;
+-- 
+2.47.3
+

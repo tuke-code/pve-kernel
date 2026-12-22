@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jamal Hadi Salim <jhs@mojatatu.com>
+Date: Wed, 9 Dec 2026 03:16:05 -0500
+Subject: [PATCH] net/sched: cls_api: drop the filter reference on a failed
+ delete notification
+
+This is a followup of commit 7d5509fa0d3d ("net: sched: extend proto
+ops with 'put' callback") as reported by Sashiko.
+
+The issue:
+tfilter_del_notify() builds the delete notification before calling
+->delete(). When the notification cannot be built for a reason other
+than -EMSGSIZE, the function returns without deleting the filter, so the
+reference taken by ops->get() is never dropped. The filter and the
+actions bound to it can no longer be freed, even by a later delete.
+
+The Fix:
+Release the reference on that error path. The put stays inside
+tfilter_del_notify(): the caller cannot tell this failure apart from a
+send failure after a successful delete, where the reference is already
+consumed.
+
+Conditions to recreate the bug:
+- CONFIG_NET_CLS_FLOWER=y, an ingress or clsact qdisc, and a flower
+  filter with a handle.
+- A process subscribed to the RTNLGRP_TC group, so the delete builds a
+  notification, plus a fault-injection kernel with CONFIG_FAILSLAB,
+  CONFIG_FAULT_INJECTION, CONFIG_FAULT_INJECTION_DEBUG_FS and
+  CONFIG_FAULT_INJECTION_STACKTRACE_FILTER.
+- Arm failslab over tfilter_notify_prep() with ignore-gfp-wait=0, then
+  delete the filter by handle: the delete returns -ENOBUFS, and the
+  reference taken by fl_get() is leaked (the next fl_delete() enters
+  with refcount 3 instead of 2).
+- CAP_NET_ADMIN in the filter's network namespace (unshare -Urn).
+
+Fixes: 7d5509fa0d3d ("net: sched: extend proto ops with 'put' callback")
+Reported-by: Sashiko (nipa) <sashiko-bot@kernel.org>
+Closes: https://netdev-ai.bots.linux.dev/sashiko/#/patchset/QDISC-H19Z.v2.20261007062551%40mojatatu.com
+Cc: stable+noautosel@kernel.org # LLM, long present, hard to trigger (failslab)
+Signed-off-by: Jamal Hadi Salim <jhs@mojatatu.com>
+Reviewed-by: Eric Dumazet <edumazet@kernel.org>
+Link: https://patch.msgid.link/QDISC-GOIX.v1.r0.20261207120449-1@mojatatu.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit a025d8e270e7647d99ae0eafcb0b1a480f652577)
+[TL: adapt to 7.0 tfilter_del_notify() without post-7.0 -EMSGSIZE
+ fallback]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/sched/cls_api.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/net/sched/cls_api.c b/net/sched/cls_api.c
+index 664adc599ca38..4f67cdfe8f23d 100644
+--- a/net/sched/cls_api.c
++++ b/net/sched/cls_api.c
+@@ -2125,6 +2125,12 @@ static int tcf_fill_node(struct net *net, struct sk_buff *skb,
+ 	return ret;
+ }
+ 
++static void tfilter_put(struct tcf_proto *tp, void *fh)
++{
++	if (tp->ops->put && fh)
++		tp->ops->put(tp, fh);
++}
++
+ static struct sk_buff *tfilter_notify_prep(struct net *net,
+ 					   struct sk_buff *oskb,
+ 					   struct nlmsghdr *n,
+@@ -2201,6 +2207,7 @@ static int tfilter_del_notify(struct net *net, struct sk_buff *oskb,
+ 				  RTM_DELTFILTER, portid, rtnl_held, extack);
+ 	if (IS_ERR(skb)) {
+ 		NL_SET_ERR_MSG(extack, "Failed to build del event notification");
++		tfilter_put(tp, fh);
+ 		return PTR_ERR(skb);
+ 	}
+ 
+@@ -2232,12 +2239,6 @@ static void tfilter_notify_chain(struct net *net, struct sk_buff *oskb,
+ 			       event, false, true, extack);
+ }
+ 
+-static void tfilter_put(struct tcf_proto *tp, void *fh)
+-{
+-	if (tp->ops->put && fh)
+-		tp->ops->put(tp, fh);
+-}
+-
+ static bool is_qdisc_ingress(__u32 classid)
+ {
+ 	return (TC_H_MIN(classid) == TC_H_MIN(TC_H_MIN_INGRESS));
+-- 
+2.47.3
+

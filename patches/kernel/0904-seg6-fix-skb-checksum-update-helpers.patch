@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrea Mayer <andrea.mayer@uniroma2.it>
+Date: Wed, 18 Nov 2026 16:02:46 +0100
+Subject: [PATCH] seg6: fix skb checksum update helpers
+
+With CHECKSUM_COMPLETE, ipv6_srh_rcv() updates skb->csum for the new
+Segments Left and destination address through seg6_update_csum().
+Replacing "from" with "to" in the packet must change skb->csum (C) to
+C - from + to, but update_csum_diff4() and update_csum_diff16() compute:
+
+  ~csum_partial({ ~from, to }, ~C) = ~(~C + ~from + to) = C + from - to
+
+This does not affect packets forwarded by ip6_forward(), which sets
+ip_summed to CHECKSUM_NONE. But when the packet is delivered on the same
+node and skb->csum was computed in software, for instance by conntrack, UDP
+can drop the packet as a checksum error. With skb->csum computed by the
+device, TCP can instead log a "hw csum failure", as if the device had
+computed a wrong skb->csum.
+
+Fix update_csum_diff4() and update_csum_diff16() to compute C - from + to.
+
+Found by manual code inspection, while checking that the skb->csum updates
+in the SRv6 receive path are consistent. A following commit adds a selftest
+that reproduces the problem with a tc ct action. The issue was confirmed in
+a VM without kernel changes or error injection: with the rest of this
+series and without this patch, that selftest fails, as UDP drops datagrams
+as checksum errors. Also tested against the srv6 selftests, and with a
+ConnectX-6 Lx NIC (mlx5) that provides CHECKSUM_COMPLETE.
+
+Cc: stable+noautosel@kernel.org # never worked
+Fixes: 1ababeba4a21 ("ipv6: implement dataplane support for rthdr type 4 (Segment Routing Header)")
+Reviewed-by: Hangbin Liu <liuhangbin@kylinos.cn>
+Signed-off-by: Andrea Mayer <andrea.mayer@uniroma2.it>
+Link: https://patch.msgid.link/20261118150251.65-2-andrea.mayer@uniroma2.it
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 47b2998b644ce644a0a002e6e35ae212936dc292)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ include/net/seg6.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/include/net/seg6.h b/include/net/seg6.h
+index 82b3fbbcbb935..01d8034e48fca 100644
+--- a/include/net/seg6.h
++++ b/include/net/seg6.h
+@@ -19,7 +19,7 @@ static inline void update_csum_diff4(struct sk_buff *skb, __be32 from,
+ {
+ 	__be32 diff[] = { ~from, to };
+ 
+-	skb->csum = ~csum_partial((char *)diff, sizeof(diff), ~skb->csum);
++	skb->csum = csum_partial(diff, sizeof(diff), skb->csum);
+ }
+ 
+ static inline void update_csum_diff16(struct sk_buff *skb, __be32 *from,
+@@ -30,7 +30,7 @@ static inline void update_csum_diff16(struct sk_buff *skb, __be32 *from,
+ 		to[0], to[1], to[2], to[3],
+ 	};
+ 
+-	skb->csum = ~csum_partial((char *)diff, sizeof(diff), ~skb->csum);
++	skb->csum = csum_partial(diff, sizeof(diff), skb->csum);
+ }
+ 
+ struct seg6_pernet_data {
+-- 
+2.47.3
+

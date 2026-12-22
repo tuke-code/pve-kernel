@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Mason <mason@kernel.org>
+Date: Thu, 3 Dec 2026 15:45:36 -0500
+Subject: [PATCH] tcp: clamp the u64 delta in tcp_rcv_rtt_measure()
+
+TCP autotuning can leave the receive buffer too small if the sender
+takes more than 71 minutes to fill a receive window.
+
+tcp_rcv_rtt_measure() uses that time as an RTT sample, but truncates it
+to u32 before tcp_rcv_rtt_update() clamps it:
+
+    tcp_mstamp - rcv_rtt_est.time = 4295000000 us
+    (u32)4295000000               = 32704 us
+    min(32704, TCP_RTT_MAX_US)    = 32704 us
+
+Without TCP timestamps, autotuning keeps the smallest sample as its RTT
+estimate for the rest of the connection.
+
+The fix used here is to clamp the sample while it is still a u64.
+
+Found by LLM code inspection, and confirmed with LLM generated
+reproducers on an unmodified kernel. Fixed by LLM, and tested with
+the reproducers and existing kernel selftests.
+
+Fixes: 645f4c6f2ebd ("tcp: switch rcv_rtt_est and rcvq_space to high resolution timestamps")
+Cc: stable+noautosel@kernel.org # hard to trigger (71 min)
+Signed-off-by: Chris Mason <mason@kernel.org>
+Reviewed-by: Jiayuan Chen <jiayuan.chen@linux.dev>
+Reviewed-by: Kuniyuki Iwashima <kuniyu@google.com>
+Link: https://patch.msgid.link/20261203202930.14580-1-mason@kernel.org
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 3d7d0b7b047145ec2678a2144cfe25d399e1bf29)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv4/tcp_input.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index f4b50a90747a2..cbce6e6553a64 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -869,7 +869,7 @@ static inline void tcp_rcv_rtt_measure(struct tcp_sock *tp)
+ 		goto new_measure;
+ 	if (before(tp->rcv_nxt, tp->rcv_rtt_est.seq))
+ 		return;
+-	delta_us = tcp_stamp_us_delta(tp->tcp_mstamp, tp->rcv_rtt_est.time);
++	delta_us = min(tp->tcp_mstamp - tp->rcv_rtt_est.time, TCP_RTT_MAX_US);
+ 	if (!delta_us)
+ 		delta_us = 1;
+ 	tcp_rcv_rtt_update(tp, delta_us, 1);
+-- 
+2.47.3
+

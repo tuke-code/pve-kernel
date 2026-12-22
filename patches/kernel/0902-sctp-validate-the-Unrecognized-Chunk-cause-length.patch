@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Stellman <astellman@stellman-greene.com>
+Date: Wed, 2 Dec 2026 11:50:10 -0500
+Subject: [PATCH] sctp: validate the Unrecognized Chunk cause length
+
+sctp_cmd_process_operr() reads the chunk type inside an Unrecognized
+Chunk cause without checking the cause length. A 4-byte cause passes
+sctp_walk_errors(), so the type byte is read from past the cause. In
+the case run, it comes from an ASCONF chunk bundled after the 8-byte
+ERROR chunk, and asconf_capable is cleared.
+
+Check that the cause holds a chunk header before reading its type. A
+short cause no longer disables ASCONF.
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Cc: stable+noautosel@kernel.org # since git start, minor impact
+Signed-off-by: Andrew Stellman <astellman@stellman-greene.com>
+Acked-by: Xin Long <lucien.xin@gmail.com>
+Link: https://patch.msgid.link/20261202165010.50048-1-bugs@stellman-greene.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit e3f6140fe693da61091a2869f6fc4746370a2c64)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/sctp/sm_sideeffect.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/net/sctp/sm_sideeffect.c b/net/sctp/sm_sideeffect.c
+index a95bf10b852bc..cfea298efddb4 100644
+--- a/net/sctp/sm_sideeffect.c
++++ b/net/sctp/sm_sideeffect.c
+@@ -971,6 +971,10 @@ static void sctp_cmd_process_operr(struct sctp_cmd_seq *cmds,
+ 		{
+ 			struct sctp_chunkhdr *unk_chunk_hdr;
+ 
++			if (ntohs(err_hdr->length) <
++			    sizeof(*err_hdr) + sizeof(*unk_chunk_hdr))
++				break;
++
+ 			unk_chunk_hdr = (struct sctp_chunkhdr *)(err_hdr + 1);
+ 			switch (unk_chunk_hdr->type) {
+ 			/* ADDIP 4.1 A9) If the peer responds to an ASCONF with
+-- 
+2.47.3
+

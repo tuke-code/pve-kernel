@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Dumazet <edumazet@kernel.org>
+Date: Wed, 16 Dec 2026 19:24:36 +0100
+Subject: [PATCH] ipmr: do not keep skb->dev in queued netlink route queries
+
+When an RTM_GETROUTE request with RTA_IIF targets a multicast
+destination that has no MFC entry, ipmr_get_route() copies the request
+skb and queues the copy on the nl_queries list of an unresolved cache
+entry, until the route is resolved or the entry expires, ten seconds
+later.
+
+The copy inherits skb->dev from the request, and ipmr_cache_unresolved()
+sets it again. This device was found with dev_get_by_index_rcu() in
+inet_rtm_getroute() and no reference is held on it. ipmr_device_event()
+only removes the vif when the device is unregistered, the queued skbs
+are left alone.
+
+ipmr_cache_resolve() and ipmr_destroy_unres() later send these skbs
+with rtnl_unicast(). netlink_unicast() runs the socket filter of the
+receiver, and filters can dereference skb->dev (SKF_AD_IFINDEX and
+SKF_AD_HATYPE for classic BPF, __sk_buff->ifindex for eBPF). If the
+device was unregistered and freed while the query was queued, this is a
+use-after-free read.
+
+Nothing needs skb->dev once a netlink query is queued:
+ipmr_cache_report() runs before that point, and the resolve and expiry
+paths only fill and send the netlink message. Clear the pointer for
+netlink queries.
+
+Regular packets waiting on the unresolved list are not changed by this
+patch.
+
+IPv6 is not affected: inet6_rtm_getroute() does not set skb->dev on the
+skb passed to ip6mr_get_route(), which then returns -ENODEV before
+queueing anything.
+
+This was discovered by an AI coding assistant during code review, while
+analysing a similar issue in inet_rtm_getroute() reported by Manas. The
+issue was not triggered, there is no reproducer.
+
+The ipmr and fib selftests (forwarding/ipmr,
+forwarding/router_multicast.sh, fib_tests.sh, fib_rule_tests.sh,
+fib-onlink-tests.sh, fib_nexthops.sh, fib_nexthop_multiprefix.sh and
+fib_nexthop_nongw.sh) pass on a KASAN kernel with this patch applied,
+with no new warnings; they do not exercise the device removal needed to
+hit this bug.
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Cc: stable@vger.kernel.org
+Signed-off-by: Eric Dumazet <edumazet@kernel.org>
+Reviewed-by: Ido Schimmel <idosch@nvidia.com>
+Reviewed-by: Hangbin Liu <liuhangbin@kylinos.cn>
+Link: https://patch.msgid.link/20261216182437.466120-3-edumazet@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 281e694ee7e66c0534f07e700fab11c125aac22f)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv4/ipmr.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/net/ipv4/ipmr.c b/net/ipv4/ipmr.c
+index ee7b3bae36581..b57721551d0c2 100644
+--- a/net/ipv4/ipmr.c
++++ b/net/ipv4/ipmr.c
+@@ -1215,7 +1215,13 @@ static int ipmr_cache_unresolved(struct mr_table *mrt, vifi_t vifi,
+ 		goto err;
+ 	}
+ 
+-	if (dev) {
++	if (nl_query) {
++		/* Netlink queries can sit in the queue long after
++		 * the RCU section ends, and no reference is held on
++		 * the device: do not keep a pointer to it.
++		 */
++		skb->dev = NULL;
++	} else if (dev) {
+ 		skb->dev = dev;
+ 		skb->skb_iif = dev->ifindex;
+ 	}
+-- 
+2.47.3
+

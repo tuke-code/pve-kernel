@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Krystian Kaniewski <krystianmkaniewski@gmail.com>
+Date: Wed, 4 Nov 2026 15:17:12 +0100
+Subject: [PATCH] net/sched: taprio: prevent cycle time extension overflow
+
+cycle_time_extension is an unrestricted signed 64-bit netlink value.
+should_change_schedules() and get_interval_end_time() add it to an
+absolute time without checking for overflow. A positive extension can
+therefore wrap the result negative. The schedule handover test then
+ignores an extension that should cover the admin base time. The
+txtime-assist path can use the same wrapped value as its extended cycle
+boundary.
+
+Add one helper that saturates positive overflow at KTIME_MAX and use it
+for both sums. Values that do not overflow, including negative
+extensions, keep their existing behavior.
+
+Cc: stable+noautosel@kernel.org # LLM fix, not seen in real life
+Fixes: c25031e99344 ("taprio: Add support for cycle-time-extension")
+Fixes: 4cfd5779bd6e ("taprio: Add support for txtime-assist mode")
+Acked-by: Vinicius Costa Gomes <vinicius.gomes@intel.com>
+Signed-off-by: Krystian Kaniewski <krystianmkaniewski@gmail.com>
+Link: https://patch.msgid.link/20261104141713.355958-3-krystianmkaniewski@gmail.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 593632c1e1f57c778cae85e0a01f4716a17fb7eb)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/sched/sch_taprio.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/net/sched/sch_taprio.c b/net/sched/sch_taprio.c
+index 650bf73d80356..bff2299c8d2a6 100644
+--- a/net/sched/sch_taprio.c
++++ b/net/sched/sch_taprio.c
+@@ -232,6 +232,18 @@ static s32 get_cycle_time_elapsed(struct sched_gate_list *sched, ktime_t time)
+ 	return time_elapsed;
+ }
+ 
++/*
++ * Netlink accepts any s64 cycle_time_extension. Saturate positive overflow
++ * so comparisons remain monotonic in end_time.
++ */
++static ktime_t taprio_cycle_ext_end(ktime_t end_time, s64 extension)
++{
++	if (extension > 0 && end_time > KTIME_MAX - extension)
++		return KTIME_MAX;
++
++	return ktime_add_ns(end_time, extension);
++}
++
+ static ktime_t get_interval_end_time(struct sched_gate_list *sched,
+ 				     struct sched_gate_list *admin,
+ 				     struct sched_entry *entry,
+@@ -242,7 +254,8 @@ static ktime_t get_interval_end_time(struct sched_gate_list *sched,
+ 
+ 	cycle_end = ktime_add_ns(intv_start, sched->cycle_time - cycle_elapsed);
+ 	intv_end = ktime_add_ns(intv_start, entry->interval);
+-	cycle_ext_end = ktime_add(cycle_end, sched->cycle_time_extension);
++	cycle_ext_end =
++		taprio_cycle_ext_end(cycle_end, sched->cycle_time_extension);
+ 
+ 	if (ktime_before(intv_end, cycle_end))
+ 		return intv_end;
+@@ -909,7 +922,8 @@ static bool should_change_schedules(const struct sched_gate_list *admin,
+ 	 * next schedule base_time, we can extend the current schedule
+ 	 * for that amount.
+ 	 */
+-	extension_time = ktime_add_ns(end_time, oper->cycle_time_extension);
++	extension_time = taprio_cycle_ext_end(end_time,
++					      oper->cycle_time_extension);
+ 
+ 	/* FIXME: the IEEE 802.1Q-2018 Specification isn't clear about
+ 	 * how precisely the extension should be made. So after
+-- 
+2.47.3
+

@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Dumazet <edumazet@kernel.org>
+Date: Wed, 16 Dec 2026 19:24:35 +0100
+Subject: [PATCH] ipv4: do not leak RCU protected skb->dev in
+ inet_rtm_getroute()
+
+When RTA_IIF is provided, inet_rtm_getroute() looks up the input device
+with dev_get_by_index_rcu() and stores it in skb->dev without taking a
+reference, so that ip_route_input_rcu() can use it. The same skb is
+then recycled to carry the netlink reply, and is passed to
+rtnl_unicast() after rcu_read_unlock(), with skb->dev still set.
+
+netlink_unicast() runs the socket filter of the receiver, and filters
+can dereference skb->dev (SKF_AD_IFINDEX and SKF_AD_HATYPE for classic
+BPF, __sk_buff->ifindex for eBPF). If the device is unregistered and
+freed after rcu_read_unlock(), the filter reads freed memory:
+
+  BUG: KASAN: slab-use-after-free in 0xffffffffc0000668
+  Read of size 4
+  ? sk_filter_trim_cap+0x41a/0xb80
+  ? netlink_unicast+0x2a1/0x870
+  ? inet_rtm_getroute+0x1866/0x2290
+  The buggy address is located 224 bytes inside of [...]
+
+This was safe when RTNL was held for the whole request, including the
+rtnl_unicast() call.
+
+ip_route_input_rcu() can also attach a not refcounted dst to the skb
+(skb_dst_set_noref()), which similarly must not outlive the RCU
+section. No reader of this dst was found after rcu_read_unlock(), but
+there is no reason to keep it around.
+
+Clear skb->dev and drop the dst once the reply has been built, before
+leaving the RCU section. This has to be done after rt_fill_info(),
+because ipmr_get_route() still needs skb->dev.
+
+IPv6 is not affected, inet6_rtm_getroute() allocates a separate skb for
+the reply and does not set skb->dev.
+
+The issue was reported by Manas; the report does not state how it was
+discovered. The reporter triggered the KASAN splat above on v7.4-rc7
+with an unmodified kernel, using a bridge device in a private netns and
+a socket filter on the netlink socket; the race window had to be forced
+from GDB, using hardware breakpoints and vCPU stops to delay the
+requesting task while the bridge was deleted. I do not have the
+reproducer. The fix was prepared with the help of an AI coding
+assistant; it was not tested against the reproducer.
+
+The ipmr and fib selftests (forwarding/ipmr,
+forwarding/router_multicast.sh, fib_tests.sh, fib_rule_tests.sh,
+fib-onlink-tests.sh, fib_nexthops.sh, fib_nexthop_multiprefix.sh and
+fib_nexthop_nongw.sh) pass on a KASAN kernel with this patch applied,
+with no new warnings; they do not exercise the device removal needed to
+hit this bug.
+
+Fixes: 394f51abb3d0 ("ipv4: route: set ipv4 RTM_GETROUTE to not use rtnl")
+Reported-by: Manas <manas@hacktron.ai>
+Cc: stable@vger.kernel.org
+Signed-off-by: Eric Dumazet <edumazet@kernel.org>
+Reviewed-by: Ido Schimmel <idosch@nvidia.com>
+Reviewed-by: Hangbin Liu <liuhangbin@kylinos.cn>
+Link: https://patch.msgid.link/20261216182437.466120-2-edumazet@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 8f1c606d6b1a05769a380ef3c2b6142d637c63c3)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv4/route.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/net/ipv4/route.c b/net/ipv4/route.c
+index 002c8a27a36f8..1e315cb3ad03b 100644
+--- a/net/ipv4/route.c
++++ b/net/ipv4/route.c
+@@ -3494,6 +3494,12 @@ static int inet_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,
+ 	if (err < 0)
+ 		goto errout_rcu;
+ 
++	/* skb->dev and a possibly not refcounted dst are only
++	 * protected by RCU, do not let them escape to netlink.
++	 */
++	skb->dev = NULL;
++	skb_dst_drop(skb);
++
+ 	rcu_read_unlock();
+ 
+ 	err = rtnl_unicast(skb, net, NETLINK_CB(in_skb).portid);
+-- 
+2.47.3
+

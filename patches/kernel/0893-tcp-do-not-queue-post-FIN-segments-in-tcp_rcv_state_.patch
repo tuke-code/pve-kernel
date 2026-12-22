@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xuanqiang Luo <luoxuanqiang@kylinos.cn>
+Date: Mon, 14 Dec 2026 15:20:27 +0900
+Subject: [PATCH] tcp: do not queue post-FIN segments in
+ tcp_rcv_state_process()
+
+In TCP_CLOSE_WAIT, TCP_CLOSING, and TCP_LAST_ACK, a FIN has already been
+received in order, so RCV_SHUTDOWN is set and tp->rcv_nxt has advanced
+past it.
+
+tcp_rcv_state_process() currently only ignores segments with
+!before(seq, tp->rcv_nxt) in these states and falls through to the
+TCP_FIN_WAIT1/TCP_FIN_WAIT2 check:
+
+  after(end_seq - th->fin, tp->rcv_nxt)
+
+An overlapping segment with seq < tp->rcv_nxt whose payload ends at
+tp->rcv_nxt and carries FIN (e.g. seq == tp->rcv_nxt - 1, 1 byte of
+payload and FIN, so end_seq == tp->rcv_nxt + 1) bypasses both checks.
+tcp_data_queue() then treats it as a partial overlap, queues it after
+the FIN on sk->sk_receive_queue, and advances tp->rcv_nxt.
+
+Repeated segments keep queueing post-FIN skbs, leaving SIOCINQ/tcp_inq()
+non-zero after EOF and causing __tcp_close() to see unread data and send
+an RST (LINUX_MIB_TCPABORTONCLOSE).
+
+Per RFC 9293 section 3.10.7.4, also ignore segments with
+after(end_seq, tp->rcv_nxt) in these states. Pure retransmissions
+(seq < tp->rcv_nxt and end_seq <= tp->rcv_nxt, such as retransmitted
+FINs) continue to fall through to TCP_FIN_WAIT1/TCP_FIN_WAIT2, where
+after(end_seq - th->fin, tp->rcv_nxt) is always false (given the
+tcp_sequence() bounds), and reach tcp_data_queue() to trigger D-SACK and
+an immediate ACK.
+
+Note that overlapping segments carrying new payload past tp->rcv_nxt in
+these three states previously fell through to the TCP_FIN_WAIT1/2 reset
+path (LINUX_MIB_TCPABORTONDATA + RST), and are now ignored just like
+seq >= tp->rcv_nxt segments.
+
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/all/sashiko-outbox-233462@kernel.org/
+Closes: https://sashiko.dev/#/bug/linux-ddef83cf-eb5a-48d6-b4ef-687a557a5260
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Cc: stable@vger.kernel.org
+Signed-off-by: Xuanqiang Luo <luoxuanqiang@kylinos.cn>
+Reviewed-by: Jiayuan Chen <jiayuan.chen@linux.dev>
+Reviewed-by: Eric Dumazet <edumazet@kernel.org>
+Reviewed-by: Kuniyuki Iwashima <kuniyu@google.com>
+Reviewed-by: Neal Cardwell <ncardwell@google.com>
+Link: https://patch.msgid.link/20261214062028.1840087-1-xuanqiang.luo@linux.dev
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 0b6f54c90495f9c6acc7876eb28ab95e4643599b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv4/tcp_input.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index cbce6e6553a64..24956d1d63686 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -7499,7 +7499,11 @@ tcp_rcv_state_process(struct sock *sk, struct sk_buff *skb)
+ 	case TCP_CLOSE_WAIT:
+ 	case TCP_CLOSING:
+ 	case TCP_LAST_ACK:
+-		if (!before(TCP_SKB_CB(skb)->seq, tp->rcv_nxt)) {
++		/* A FIN has already been received; ignore segments at or
++		 * extending past tp->rcv_nxt.
++		 */
++		if (!before(TCP_SKB_CB(skb)->seq, tp->rcv_nxt) ||
++		    after(TCP_SKB_CB(skb)->end_seq, tp->rcv_nxt)) {
+ 			/* If a subflow has been reset, the packet should not
+ 			 * continue to be processed, drop the packet.
+ 			 */
+-- 
+2.47.3
+

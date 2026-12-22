@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dave Seddon <dave.seddon.ca@gmail.com>
+Date: Sun, 29 Nov 2026 16:42:40 -0800
+Subject: [PATCH] net/sched: cls_cgroup: return the new filter from
+ cls_cgroup_change()
+
+Return the new filter through *arg, as the other classifiers do.
+cls_cgroup_change() never sets it, so the RTM_NEWTFILTER notification
+for a cgroup add or replace has handle 0 and no TCA_OPTIONS:
+
+  # tc -echo filter add dev d0 ingress handle 7 pref 1 cgroup action ok
+  added filter dev d0 ingress protocol all pref 1 cgroup chain 0
+
+With this patch it carries handle 0x7 and the action.
+
+Fixes: f400923735ec ("pkt_sched: Control group classifier")
+Cc: stable+noautosel@kernel.org # goes back to cls intro in 2008
+Signed-off-by: Dave Seddon <dave.seddon.ca@gmail.com>
+Link: https://patch.msgid.link/20261130004241.4025907-3-dave.seddon.ca@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 8dff40e7d68d9b5b93c47b97c7ff37843903ded3)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/sched/cls_cgroup.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/net/sched/cls_cgroup.c b/net/sched/cls_cgroup.c
+index 210fd9fd26d83..50fee4722206a 100644
+--- a/net/sched/cls_cgroup.c
++++ b/net/sched/cls_cgroup.c
+@@ -119,6 +119,7 @@ static int cls_cgroup_change(struct net *net, struct sk_buff *in_skb,
+ 	if (err < 0)
+ 		goto errout;
+ 
++	*arg = new;
+ 	rcu_assign_pointer(tp->root, new);
+ 	if (head) {
+ 		tcf_exts_get_net(&head->exts);
+-- 
+2.47.3
+

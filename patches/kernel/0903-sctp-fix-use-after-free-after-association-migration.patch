@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yong Liu <pkfxxxing@gmail.com>
+Date: Thu, 17 Dec 2026 11:03:17 +0800
+Subject: [PATCH] sctp: fix use-after-free after association migration
+
+SCTP timers and ICMP error handling can cache asoc->base.sk before
+locking it. If accept or peeloff migrates the association in between,
+processing under the old socket lock can race with an abort on the new
+socket that frees the association's queues. Transport and association
+references do not keep those queues alive. With mdelay() instrumentation
+widening the race, KASAN reported a slab-use-after-free in
+sctp_chunk_abandoned() from the T3 retransmit path.
+
+Recheck the association's socket after taking its BH lock and defer
+mismatched timer callbacks through the existing retry path. Pass the
+locked socket to the IPv4 and IPv6 ICMP handlers instead of rereading it,
+and treat a mismatch like a busy socket before processing ICMP errors.
+Skip socket error reporting after migration and check PMTU only under
+the owning socket's lock.
+
+Use READ_ONCE() for socket pointer reads in these paths and receive/backlog
+processing, including transport lookup, paired with WRITE_ONCE() in
+sctp_assoc_migrate(). Take the new socket reference before publishing it.
+The cached socket is protected by BH context and the endpoint's
+RCU-deferred sock_put().
+
+This issue was discovered by an LLM.
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Cc: stable@vger.kernel.org
+Acked-by: Xin Long <lucien.xin@gmail.com>
+Signed-off-by: Yong Liu <pkfxxxing@gmail.com>
+Link: https://patch.msgid.link/20261217030320.1656545-1-pkfxxxing@gmail.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 89bf6b8aabedd06a579fddb681470ac7d5d349f1)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/sctp/associola.c     |  4 ++--
+ net/sctp/input.c         | 49 ++++++++++++++++++++--------------------
+ net/sctp/ipv6.c          | 13 ++++++-----
+ net/sctp/sm_sideeffect.c | 41 ++++++++++++++++-----------------
+ net/sctp/transport.c     |  4 ++++
+ 5 files changed, 57 insertions(+), 54 deletions(-)
+
+diff --git a/net/sctp/associola.c b/net/sctp/associola.c
+index 4521be3bd85aa..c5d520c8d799a 100644
+--- a/net/sctp/associola.c
++++ b/net/sctp/associola.c
+@@ -1088,8 +1088,8 @@ void sctp_assoc_migrate(struct sctp_association *assoc, struct sock *newsk)
+ 	sctp_endpoint_hold(assoc->ep);
+ 
+ 	/* Get a reference to the new sock.  */
+-	assoc->base.sk = newsk;
+-	sock_hold(assoc->base.sk);
++	sock_hold(newsk);
++	WRITE_ONCE(assoc->base.sk, newsk);
+ 
+ 	/* Add the association to the new endpoint's list of associations.  */
+ 	sctp_endpoint_add_asoc(newsp->ep, assoc);
+diff --git a/net/sctp/input.c b/net/sctp/input.c
+index 9494cfa51106c..555695718abf9 100644
+--- a/net/sctp/input.c
++++ b/net/sctp/input.c
+@@ -169,7 +169,7 @@ int sctp_rcv(struct sk_buff *skb)
+ 
+ 	/* Retrieve the common input handling substructure. */
+ 	rcvr = asoc ? &asoc->base : &ep->base;
+-	sk = rcvr->sk;
++	sk = READ_ONCE(rcvr->sk);
+ 
+ 	/*
+ 	 * RFC 2960, 8.4 - Handle "Out of the blue" Packets.
+@@ -217,7 +217,7 @@ int sctp_rcv(struct sk_buff *skb)
+ 	 */
+ 	bh_lock_sock(sk);
+ 
+-	if (sk != rcvr->sk) {
++	if (sk != READ_ONCE(rcvr->sk)) {
+ 		/* Our cached sk is different from the rcvr->sk.  This is
+ 		 * because migrate()/accept() may have moved the association
+ 		 * to a new socket and released all the sockets.  So now we
+@@ -226,7 +226,7 @@ int sctp_rcv(struct sk_buff *skb)
+ 		 * of the current sk.
+ 		 */
+ 		bh_unlock_sock(sk);
+-		sk = rcvr->sk;
++		sk = READ_ONCE(rcvr->sk);
+ 		bh_lock_sock(sk);
+ 	}
+ 
+@@ -292,7 +292,7 @@ int sctp_backlog_rcv(struct sock *sk, struct sk_buff *skb)
+ 		goto done;
+ 	}
+ 
+-	if (unlikely(rcvr->sk != sk)) {
++	if (unlikely(READ_ONCE(rcvr->sk) != sk)) {
+ 		/* In this case, the association moved from one socket to
+ 		 * another.  We are currently sitting on the backlog of the
+ 		 * old socket, so we need to move.
+@@ -304,7 +304,7 @@ int sctp_backlog_rcv(struct sock *sk, struct sk_buff *skb)
+ 		 * Otherwise, we can safely push the chunk on the inqueue.
+ 		 */
+ 
+-		sk = rcvr->sk;
++		sk = READ_ONCE(rcvr->sk);
+ 		local_bh_disable();
+ 		bh_lock_sock(sk);
+ 
+@@ -372,12 +372,7 @@ static int sctp_add_backlog(struct sock *sk, struct sk_buff *skb)
+ void sctp_icmp_frag_needed(struct sock *sk, struct sctp_association *asoc,
+ 			   struct sctp_transport *t, __u32 pmtu)
+ {
+-	if (!t ||
+-	    (t->pathmtu <= pmtu &&
+-	     t->pl.probe_size + sctp_transport_pl_hlen(t) <= pmtu))
+-		return;
+-
+-	if (sock_owned_by_user(sk)) {
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
+ 		atomic_set(&t->mtu_info, pmtu);
+ 		asoc->pmtu_pending = 1;
+ 		t->pmtu_pending = 1;
+@@ -410,7 +405,8 @@ void sctp_icmp_redirect(struct sock *sk, struct sctp_transport *t,
+ {
+ 	struct dst_entry *dst;
+ 
+-	if (sock_owned_by_user(sk) || !t)
++	if (sock_owned_by_user(sk) ||
++	    sk != READ_ONCE(t->asoc->base.sk))
+ 		return;
+ 	dst = sctp_transport_dst_check(t);
+ 	if (dst)
+@@ -432,7 +428,7 @@ void sctp_icmp_proto_unreachable(struct sock *sk,
+ 			   struct sctp_association *asoc,
+ 			   struct sctp_transport *t)
+ {
+-	if (sock_owned_by_user(sk)) {
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
+ 		if (timer_pending(&t->proto_unreach_timer))
+ 			return;
+ 		else {
+@@ -492,7 +488,7 @@ struct sock *sctp_err_lookup(struct net *net, int family, struct sk_buff *skb,
+ 	if (!asoc)
+ 		return NULL;
+ 
+-	sk = asoc->base.sk;
++	sk = READ_ONCE(asoc->base.sk);
+ 
+ 	/* RFC 4960, Appendix C. ICMP Handling
+ 	 *
+@@ -526,7 +522,7 @@ struct sock *sctp_err_lookup(struct net *net, int family, struct sk_buff *skb,
+ 	/* If too many ICMPs get dropped on busy
+ 	 * servers this needs to be solved differently.
+ 	 */
+-	if (sock_owned_by_user(sk))
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk))
+ 		__NET_INC_STATS(net, LINUX_MIB_LOCKDROPPEDICMPS);
+ 
+ 	*app = asoc;
+@@ -546,11 +542,11 @@ void sctp_err_finish(struct sock *sk, struct sctp_transport *t)
+ 	sctp_transport_put(t);
+ }
+ 
+-static void sctp_v4_err_handle(struct sctp_transport *t, struct sk_buff *skb,
++static void sctp_v4_err_handle(struct sock *sk, struct sctp_transport *t,
++			       struct sk_buff *skb,
+ 			       __u8 type, __u8 code, __u32 info)
+ {
+ 	struct sctp_association *asoc = t->asoc;
+-	struct sock *sk = asoc->base.sk;
+ 	int err = 0;
+ 
+ 	switch (type) {
+@@ -582,10 +578,12 @@ static void sctp_v4_err_handle(struct sctp_transport *t, struct sk_buff *skb,
+ 	default:
+ 		return;
+ 	}
+-	if (!sock_owned_by_user(sk) && inet_test_bit(RECVERR, sk)) {
++	if (!sock_owned_by_user(sk) && sk == READ_ONCE(asoc->base.sk) &&
++	    inet_test_bit(RECVERR, sk)) {
+ 		sk->sk_err = err;
+ 		sk_error_report(sk);
+-	} else {  /* Only an error on timeout */
++	} else if (sk == READ_ONCE(asoc->base.sk)) {
++		/* Only an error on timeout */
+ 		WRITE_ONCE(sk->sk_err_soft, err);
+ 	}
+ }
+@@ -630,7 +628,7 @@ int sctp_v4_err(struct sk_buff *skb, __u32 info)
+ 		return -ENOENT;
+ 	}
+ 
+-	sctp_v4_err_handle(transport, skb, type, code, info);
++	sctp_v4_err_handle(sk, transport, skb, type, code, info);
+ 	sctp_err_finish(sk, transport);
+ 
+ 	return 0;
+@@ -660,7 +658,7 @@ int sctp_udp_v4_err(struct sock *sk, struct sk_buff *skb)
+ 	}
+ 	if (hdr->type == ICMP_DEST_UNREACH && hdr->code == ICMP_FRAG_NEEDED)
+ 		info = ntohs(hdr->un.frag.mtu);
+-	sctp_v4_err_handle(t, skb, hdr->type, hdr->code, info);
++	sctp_v4_err_handle(sk, t, skb, hdr->type, hdr->code, info);
+ 
+ 	sctp_err_finish(sk, t);
+ 	return 1;
+@@ -1001,7 +999,7 @@ struct sctp_transport *sctp_addrs_lookup_transport(
+ {
+ 	struct rhlist_head *tmp, *list;
+ 	struct sctp_transport *t;
+-	int bound_dev_if;
++	struct sock *sk;
+ 	struct sctp_hash_cmp_arg arg = {
+ 		.paddr = paddr,
+ 		.net   = net,
+@@ -1015,10 +1013,11 @@ struct sctp_transport *sctp_addrs_lookup_transport(
+ 		if (!sctp_transport_hold(t))
+ 			continue;
+ 
+-		bound_dev_if = READ_ONCE(t->asoc->base.sk->sk_bound_dev_if);
+-		if (sctp_sk_bound_dev_eq(net, bound_dev_if, dif, sdif) &&
++		sk = READ_ONCE(t->asoc->base.sk);
++		if (sctp_sk_bound_dev_eq(net, READ_ONCE(sk->sk_bound_dev_if),
++					 dif, sdif) &&
+ 		    sctp_bind_addr_match(&t->asoc->base.bind_addr,
+-					 laddr, sctp_sk(t->asoc->base.sk)))
++					 laddr, sctp_sk(sk)))
+ 			return t;
+ 		sctp_transport_put(t);
+ 	}
+diff --git a/net/sctp/ipv6.c b/net/sctp/ipv6.c
+index ad5c951efdf06..eacb2ce494c94 100644
+--- a/net/sctp/ipv6.c
++++ b/net/sctp/ipv6.c
+@@ -123,11 +123,11 @@ static struct notifier_block sctp_inet6addr_notifier = {
+ 	.notifier_call = sctp_inet6addr_event,
+ };
+ 
+-static void sctp_v6_err_handle(struct sctp_transport *t, struct sk_buff *skb,
++static void sctp_v6_err_handle(struct sock *sk, struct sctp_transport *t,
++			       struct sk_buff *skb,
+ 			       __u8 type, __u8 code, __u32 info)
+ {
+ 	struct sctp_association *asoc = t->asoc;
+-	struct sock *sk = asoc->base.sk;
+ 	int err = 0;
+ 
+ 	switch (type) {
+@@ -149,10 +149,11 @@ static void sctp_v6_err_handle(struct sctp_transport *t, struct sk_buff *skb,
+ 	}
+ 
+ 	icmpv6_err_convert(type, code, &err);
+-	if (!sock_owned_by_user(sk) && inet6_test_bit(RECVERR6, sk)) {
++	if (!sock_owned_by_user(sk) && sk == READ_ONCE(asoc->base.sk) &&
++	    inet6_test_bit(RECVERR6, sk)) {
+ 		sk->sk_err = err;
+ 		sk_error_report(sk);
+-	} else {
++	} else if (sk == READ_ONCE(asoc->base.sk)) {
+ 		WRITE_ONCE(sk->sk_err_soft, err);
+ 	}
+ }
+@@ -184,7 +185,7 @@ static int sctp_v6_err(struct sk_buff *skb, struct inet6_skb_parm *opt,
+ 		return -ENOENT;
+ 	}
+ 
+-	sctp_v6_err_handle(transport, skb, type, code, ntohl(info));
++	sctp_v6_err_handle(sk, transport, skb, type, code, ntohl(info));
+ 	sctp_err_finish(sk, transport);
+ 
+ 	return 0;
+@@ -214,7 +215,7 @@ int sctp_udp_v6_err(struct sock *sk, struct sk_buff *skb)
+ 	}
+ 	if (hdr->icmp6_type == ICMPV6_PKT_TOOBIG)
+ 		info = ntohl(hdr->icmp6_mtu);
+-	sctp_v6_err_handle(t, skb, hdr->icmp6_type, hdr->icmp6_code, info);
++	sctp_v6_err_handle(sk, t, skb, hdr->icmp6_type, hdr->icmp6_code, info);
+ 
+ 	sctp_err_finish(sk, t);
+ 	return 1;
+diff --git a/net/sctp/sm_sideeffect.c b/net/sctp/sm_sideeffect.c
+index cfea298efddb4..d2e63d9fda47e 100644
+--- a/net/sctp/sm_sideeffect.c
++++ b/net/sctp/sm_sideeffect.c
+@@ -233,15 +233,14 @@ void sctp_generate_t3_rtx_event(struct timer_list *t)
+ 	struct sctp_transport *transport =
+ 		timer_container_of(transport, t, T3_rtx_timer);
+ 	struct sctp_association *asoc = transport->asoc;
+-	struct sock *sk = asoc->base.sk;
++	struct sock *sk = READ_ONCE(asoc->base.sk);
+ 	struct net *net = sock_net(sk);
+ 	int error;
+ 
+-	/* Check whether a task is in the sock.  */
+-
++	/* Defer if the socket is busy or the association has migrated. */
+ 	bh_lock_sock(sk);
+-	if (sock_owned_by_user(sk)) {
+-		pr_debug("%s: sock is busy\n", __func__);
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
++		pr_debug("%s: sock is busy or moved\n", __func__);
+ 
+ 		/* Try again later.  */
+ 		sctp_transport_hold(transport);
+@@ -271,13 +270,13 @@ void sctp_generate_t3_rtx_event(struct timer_list *t)
+ static void sctp_generate_timeout_event(struct sctp_association *asoc,
+ 					enum sctp_event_timeout timeout_type)
+ {
+-	struct sock *sk = asoc->base.sk;
++	struct sock *sk = READ_ONCE(asoc->base.sk);
+ 	struct net *net = sock_net(sk);
+ 	int error = 0;
+ 
+ 	bh_lock_sock(sk);
+-	if (sock_owned_by_user(sk)) {
+-		pr_debug("%s: sock is busy: timer %d\n", __func__,
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
++		pr_debug("%s: sock is busy or moved: timer %d\n", __func__,
+ 			 timeout_type);
+ 
+ 		/* Try again later.  */
+@@ -362,7 +361,7 @@ static void sctp_generate_autoclose_event(struct timer_list *t)
+ 	sctp_generate_timeout_event(asoc, SCTP_EVENT_TIMEOUT_AUTOCLOSE);
+ }
+ 
+-/* Generate a heart beat event.  If the sock is busy, reschedule.   Make
++/* Generate a heart beat event.  If the sock is busy or moved, reschedule.   Make
+  * sure that the transport is still valid.
+  */
+ void sctp_generate_heartbeat_event(struct timer_list *t)
+@@ -370,14 +369,14 @@ void sctp_generate_heartbeat_event(struct timer_list *t)
+ 	struct sctp_transport *transport = timer_container_of(transport, t,
+ 							      hb_timer);
+ 	struct sctp_association *asoc = transport->asoc;
+-	struct sock *sk = asoc->base.sk;
++	struct sock *sk = READ_ONCE(asoc->base.sk);
+ 	struct net *net = sock_net(sk);
+ 	u32 elapsed, timeout;
+ 	int error = 0;
+ 
+ 	bh_lock_sock(sk);
+-	if (sock_owned_by_user(sk)) {
+-		pr_debug("%s: sock is busy\n", __func__);
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
++		pr_debug("%s: sock is busy or moved\n", __func__);
+ 
+ 		/* Try again later.  */
+ 		sctp_transport_hold(transport);
+@@ -418,12 +417,12 @@ void sctp_generate_proto_unreach_event(struct timer_list *t)
+ 	struct sctp_transport *transport =
+ 		timer_container_of(transport, t, proto_unreach_timer);
+ 	struct sctp_association *asoc = transport->asoc;
+-	struct sock *sk = asoc->base.sk;
++	struct sock *sk = READ_ONCE(asoc->base.sk);
+ 	struct net *net = sock_net(sk);
+ 
+ 	bh_lock_sock(sk);
+-	if (sock_owned_by_user(sk)) {
+-		pr_debug("%s: sock is busy\n", __func__);
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
++		pr_debug("%s: sock is busy or moved\n", __func__);
+ 
+ 		/* Try again later.  */
+ 		sctp_transport_hold(transport);
+@@ -454,13 +453,13 @@ void sctp_generate_reconf_event(struct timer_list *t)
+ 	struct sctp_transport *transport =
+ 		timer_container_of(transport, t, reconf_timer);
+ 	struct sctp_association *asoc = transport->asoc;
+-	struct sock *sk = asoc->base.sk;
++	struct sock *sk = READ_ONCE(asoc->base.sk);
+ 	struct net *net = sock_net(sk);
+ 	int error = 0;
+ 
+ 	bh_lock_sock(sk);
+-	if (sock_owned_by_user(sk)) {
+-		pr_debug("%s: sock is busy\n", __func__);
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
++		pr_debug("%s: sock is busy or moved\n", __func__);
+ 
+ 		/* Try again later.  */
+ 		sctp_transport_hold(transport);
+@@ -492,13 +491,13 @@ void sctp_generate_probe_event(struct timer_list *t)
+ 	struct sctp_transport *transport = timer_container_of(transport, t,
+ 							      probe_timer);
+ 	struct sctp_association *asoc = transport->asoc;
+-	struct sock *sk = asoc->base.sk;
++	struct sock *sk = READ_ONCE(asoc->base.sk);
+ 	struct net *net = sock_net(sk);
+ 	int error = 0;
+ 
+ 	bh_lock_sock(sk);
+-	if (sock_owned_by_user(sk)) {
+-		pr_debug("%s: sock is busy\n", __func__);
++	if (sock_owned_by_user(sk) || sk != READ_ONCE(asoc->base.sk)) {
++		pr_debug("%s: sock is busy or moved\n", __func__);
+ 
+ 		/* Try again later.  */
+ 		sctp_transport_hold(transport);
+diff --git a/net/sctp/transport.c b/net/sctp/transport.c
+index 6ea55b9fbde45..2124e73f7e794 100644
+--- a/net/sctp/transport.c
++++ b/net/sctp/transport.c
+@@ -404,6 +404,10 @@ bool sctp_transport_update_pmtu(struct sctp_transport *t, u32 pmtu)
+ 	}
+ 	pmtu = SCTP_TRUNC4(pmtu);
+ 
++	if (t->pathmtu <= pmtu &&
++	    t->pl.probe_size + sctp_transport_pl_hlen(t) <= pmtu)
++		return false;
++
+ 	if (sctp_transport_pl_enabled(t))
+ 		return sctp_transport_pl_toobig(t, pmtu - sctp_transport_pl_hlen(t));
+ 
+-- 
+2.47.3
+

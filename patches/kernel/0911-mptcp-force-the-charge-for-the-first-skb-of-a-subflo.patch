@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Mason <mason@kernel.org>
+Date: Tue, 15 Dec 2026 17:47:08 +0100
+Subject: [PATCH] mptcp: force the charge for the first skb of a subflow
+
+After a fallback to TCP, an MPTCP connection can stay stalled once TCP
+memory use is back below the hard limit of net.ipv4.tcp_mem, and above
+that limit send() on an idle MPTCP socket can leave its data unsent.
+
+A push moves data from the write queue of the MPTCP socket to a subflow,
+and charges the subflow twice: for a new skb in __mptcp_alloc_tx_skb()
+and for the payload in mptcp_sendmsg_frag(). On an idle socket, with
+nothing queued, TCP forces both charges past the limit, in
+tcp_stream_alloc_skb() and tcp_wmem_schedule(), since no ACK would ever
+restart such a socket. But a push forces neither, so above the hard
+limit both can be refused, and the push then moves no data.
+
+Commit 29a4a1f948e9 ("mptcp: arm the rtx timer if a push leaves data
+behind") repeats such a push from the MPTCP retransmission (rtx) timer.
+But each attempt fails while memory use stays above the limit. After a
+fallback that timer is disabled, so the data stays unsent until another
+event, such as the next send(), repeats the push.
+
+The fix used here is to:
+- force the charge for the skb if the subflow has nothing queued
+- charge the payload with tcp_wmem_schedule()
+- send only the bytes that tcp_wmem_schedule() grants
+
+The first skb of an MPTCP-level reinjection is then forced too, as it is
+sent on a subflow with nothing queued. This is bounded the same way.
+
+This issue has been found with the help of an LLM, and reproduced in a
+VM, with the reproducer shared with the original version of this patch:
+a TCP memory shortage, for 30 seconds, during which each of ten idle
+MPTCP clients calls send() once. Without this patch, only 5 of them had
+their answer during the shortage, versus 8 with it: the 2 others are
+blocked in send() during the shortage, which is not fixed here. Some
+answers only came after the next send(), 300 seconds later, because of
+the issue fixed by the commit mentioned above:
+
+  IDLE label=behind-the-second-send t=338.9 conn=0 [...] answer_at=336.4
+  IDLE label=behind-the-second-send t=338.9 conn=1 [...] answer_at=4.2
+
+Fixes: 724cfd2ee8aa ("mptcp: allocate TX skbs in msk context")
+Cc: stable@vger.kernel.org
+Signed-off-by: Chris Mason <mason@kernel.org>
+[ Shorter comments. Commit message: the first skb of a reinjection is
+  forced too + how the issue was found, and its symptoms. ]
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261215-net-mptcp-misc-fixes-7-5-rc0-v1-3-39063154cdfb@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 50b325ca1c4f14abf0d601250f017147c55ff5bb)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/mptcp/protocol.c | 23 ++++++++++++++++-------
+ 1 file changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/net/mptcp/protocol.c b/net/mptcp/protocol.c
+index a96d008a20ee3..69855710646d2 100644
+--- a/net/mptcp/protocol.c
++++ b/net/mptcp/protocol.c
+@@ -1270,13 +1270,17 @@ static struct sk_buff *__mptcp_alloc_tx_skb(struct sock *sk, struct sock *ssk, g
+ 	if (!skb)
+ 		return NULL;
+ 
+-	if (likely(sk_wmem_schedule(ssk, skb->truesize))) {
+-		tcp_skb_entail(ssk, skb);
+-		return skb;
++	/* like TCP, force the charge if nothing is queued */
++	if (tcp_rtx_and_write_queues_empty(ssk)) {
++		sk_forced_mem_schedule(ssk, skb->truesize);
++	} else if (unlikely(!sk_wmem_schedule(ssk, skb->truesize))) {
++		tcp_skb_tsorted_anchor_cleanup(skb);
++		kfree_skb(skb);
++		return NULL;
+ 	}
+-	tcp_skb_tsorted_anchor_cleanup(skb);
+-	kfree_skb(skb);
+-	return NULL;
++
++	tcp_skb_entail(ssk, skb);
++	return skb;
+ }
+ 
+ static struct sk_buff *mptcp_alloc_tx_skb(struct sock *sk, struct sock *ssk, bool data_lock_held)
+@@ -1333,6 +1337,7 @@ static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
+ 	bool reuse_skb = true;
+ 	struct sk_buff *skb;
+ 	size_t copy;
++	int avail;
+ 	int i;
+ 
+ 	pr_debug("msk=%p ssk=%p sending dfrag at seq=%llu len=%u already sent=%u\n",
+@@ -1439,10 +1444,14 @@ static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
+ 	}
+ 
+ 	copy = min_t(size_t, copy, info->limit - info->sent);
+-	if (!sk_wmem_schedule(ssk, copy)) {
++
++	/* like TCP, allow some progress up to tcp_wmem[0] */
++	avail = tcp_wmem_schedule(ssk, copy);
++	if (avail <= 0) {
+ 		tcp_remove_empty_skb(ssk);
+ 		return -ENOMEM;
+ 	}
++	copy = avail;
+ 
+ 	if (can_coalesce) {
+ 		skb_frag_size_add(&skb_shinfo(skb)->frags[i - 1], copy);
+-- 
+2.47.3
+

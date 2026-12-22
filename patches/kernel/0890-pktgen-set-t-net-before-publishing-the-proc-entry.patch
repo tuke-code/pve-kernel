@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yuanfu Xie <yuanfuxie@stu.pku.edu.cn>
+Date: Tue, 8 Dec 2026 03:02:56 +0800
+Subject: [PATCH] pktgen: set t->net before publishing the proc entry
+
+pktgen_create_thread() creates /proc/net/pktgen/kpktgend_<cpu> with
+proc_create_data() and stores t->net = pn only after that call returns.
+In between the entry is already live: a write of "add_device <if>" that
+arrives then reaches pktgen_add_device(), which passes the still-NULL
+t->net to __pktgen_NN_threads(), and the first list_for_each_entry()
+there reads address 0x10:
+
+  BUG: KASAN: null-ptr-deref in pktgen_thread_write+0x32c/0xc60 [pktgen]
+  Read of size 8 at addr 0000000000000010 by task repro/76
+  CPU: 1 UID: 0 PID: 76 Comm: repro Not tainted 7.3.0 #1 PREEMPT(lazy)
+  Call Trace:
+   <TASK>
+   pktgen_thread_write+0x32c/0xc60 [pktgen]
+   proc_reg_write+0xe0/0x140
+   vfs_write+0x1b1/0x7d0
+   ksys_write+0xc9/0x160
+   do_syscall_64+0x116/0x5f0
+   entry_SYSCALL_64_after_hwframe+0x77/0x7f
+   </TASK>
+  BUG: kernel NULL pointer dereference, address: 0000000000000010
+  Oops: Oops: 0000 [#1] SMP KASAN NOPTI
+  RIP: 0010:pktgen_thread_write+0x32c/0xc60 [pktgen]
+  CR2: 0000000000000010
+
+(pktgen_add_device() and __pktgen_NN_threads() are inlined into
+pktgen_thread_write().)
+
+The writer dies holding pktgen_thread_lock, and the mutex is never
+released again.  From then on every later add_device or rem_device_all
+write to kpktgend_* (the two commands pktgen_thread_write() takes
+pktgen_thread_lock for), the NETDEV_UNREGISTER notifier
+(pktgen_device_event() runs under rtnl_lock) and the exit path of every
+network namespace block on that mutex.
+
+The window opens once per CPU and existing network namespace while
+pktgen.ko is being loaded, which takes CAP_SYS_MODULE.  The entry is
+created with mode 0600; in the initial namespaces it is owned by root,
+and in a network namespace owned by a non-initial user namespace it
+belongs to uid 0 of that user namespace (fs/proc/proc_net.c:382-390).
+
+Found by a static analysis pass over kernel init paths that looks for
+objects published before they are fully initialized.  The window is the
+few instructions between proc_register() making the entry visible and
+the store.  Without any instrumentation the window was hit in 3 of 5
+runs of pktgen insmod/rmmod loops of 500 to 1500 loads (hit on the
+78th, 493rd and 734th load; 2305 loads in total across the five runs),
+and with the return of proc_create_data() delayed by 1 s by an
+out-of-tree kretprobe module (no kernel code modified) it was hit in
+3 of 3 runs.  The trace above is from one of the uninstrumented runs.
+
+Store t->net before the entry is created.  pn is a function argument, so
+nothing else needs to move, and the error path after proc_create_data()
+does not use t->net.
+
+Fixes: 4e58a0275015 ("pktgen: support net namespace")
+Cc: stable+noautosel@kernel.org # LLM report, root-in-netns, since start
+Signed-off-by: Yuanfu Xie <yuanfuxie@stu.pku.edu.cn>
+Link: https://patch.msgid.link/B985763C-143A-436C-8898-B0C25DD7E32B@stu.pku.edu.cn
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 7760bf1657374e125618f37ca9f3704ed6c70dcf)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/core/pktgen.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/core/pktgen.c b/net/core/pktgen.c
+index a41ed9efc0f0c..4798a5f40ce3c 100644
+--- a/net/core/pktgen.c
++++ b/net/core/pktgen.c
+@@ -3991,6 +3991,7 @@ static int __net_init pktgen_create_thread(int cpu, struct pktgen_net *pn)
+ 	}
+ 
+ 	t->tsk = p;
++	t->net = pn;
+ 
+ 	pe = proc_create_data(t->tsk->comm, 0600, pn->proc_dir,
+ 			      &pktgen_thread_proc_ops, t);
+@@ -4003,7 +4004,6 @@ static int __net_init pktgen_create_thread(int cpu, struct pktgen_net *pn)
+ 		return -EINVAL;
+ 	}
+ 
+-	t->net = pn;
+ 	get_task_struct(p);
+ 	wake_up_process(p);
+ 	wait_for_completion(&t->start_done);
+-- 
+2.47.3
+

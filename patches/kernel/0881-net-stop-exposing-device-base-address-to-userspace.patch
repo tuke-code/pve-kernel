@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhengchuan Liang <zcliangcn@gmail.com>
+Date: Sun, 13 Dec 2026 14:42:42 -0800
+Subject: [PATCH] net: stop exposing device base address to userspace
+
+net_device::base_addr is a legacy field for device I/O addresses. Some
+drivers still use it internally, but many MMIO drivers store a kernel
+virtual address in it.
+
+Unprivileged RTM_GETLINK requests expose the complete value through
+IFLA_MAP, while SIOCGIFMAP exposes its low 16 bits. The generic code
+cannot distinguish an I/O address from a kernel pointer.
+
+Preserve the UAPI layouts and drivers' internal values, but report
+base_addr as zero through both read paths. Leave the other map fields and
+SIOCSIFMAP unchanged.
+
+The issue was discovered using an LLM.
+
+Cc: stable+noautosel@kernel.org # high regression risk
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Signed-off-by: Zhengchuan Liang <zcliangcn@gmail.com>
+Link: https://patch.msgid.link/20261213224242.1492582-1-zcliangcn@gmail.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit ee5f7cbc419668eb71e951b8715fc092e761fa2b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/core/dev_ioctl.c | 5 +++--
+ net/core/rtnetlink.c | 2 +-
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/net/core/dev_ioctl.c b/net/core/dev_ioctl.c
+index 1ad5a3fa65e8a..a36a0090a24c9 100644
+--- a/net/core/dev_ioctl.c
++++ b/net/core/dev_ioctl.c
+@@ -88,12 +88,13 @@ static int dev_getifmap(struct net_device *dev, struct ifreq *ifr)
+ {
+ 	struct ifmap *ifmap = &ifr->ifr_map;
+ 
++	/* Do not expose base_addr because drivers may store a kernel pointer. */
+ 	if (in_compat_syscall()) {
+ 		struct compat_ifmap *cifmap = (struct compat_ifmap *)ifmap;
+ 
+ 		cifmap->mem_start = dev->mem_start;
+ 		cifmap->mem_end   = dev->mem_end;
+-		cifmap->base_addr = dev->base_addr;
++		cifmap->base_addr = 0;
+ 		cifmap->irq       = dev->irq;
+ 		cifmap->dma       = dev->dma;
+ 		cifmap->port      = dev->if_port;
+@@ -103,7 +104,7 @@ static int dev_getifmap(struct net_device *dev, struct ifreq *ifr)
+ 
+ 	ifmap->mem_start  = dev->mem_start;
+ 	ifmap->mem_end    = dev->mem_end;
+-	ifmap->base_addr  = dev->base_addr;
++	ifmap->base_addr  = 0;
+ 	ifmap->irq        = dev->irq;
+ 	ifmap->dma        = dev->dma;
+ 	ifmap->port       = dev->if_port;
+diff --git a/net/core/rtnetlink.c b/net/core/rtnetlink.c
+index 1c090c1cc6b5a..5a70606756572 100644
+--- a/net/core/rtnetlink.c
++++ b/net/core/rtnetlink.c
+@@ -1703,10 +1703,10 @@ static int rtnl_fill_link_ifmap(struct sk_buff *skb,
+ {
+ 	struct rtnl_link_ifmap map;
+ 
++	/* Do not expose base_addr because drivers may store a kernel pointer. */
+ 	memset(&map, 0, sizeof(map));
+ 	map.mem_start = READ_ONCE(dev->mem_start);
+ 	map.mem_end   = READ_ONCE(dev->mem_end);
+-	map.base_addr = READ_ONCE(dev->base_addr);
+ 	map.irq       = READ_ONCE(dev->irq);
+ 	map.dma       = READ_ONCE(dev->dma);
+ 	map.port      = READ_ONCE(dev->if_port);
+-- 
+2.47.3
+

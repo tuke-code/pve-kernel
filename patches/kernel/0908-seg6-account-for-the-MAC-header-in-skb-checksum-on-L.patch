@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrea Mayer <andrea.mayer@uniroma2.it>
+Date: Wed, 18 Nov 2026 16:02:50 +0100
+Subject: [PATCH] seg6: account for the MAC header in skb checksum on L2
+ encapsulation
+
+In L2ENCAP and L2ENCAP_RED mode, seg6_do_srh() puts the MAC header back
+in front of the frame with skb_push(), without adding it to skb->csum.
+The encapsulation then calls skb_postpush_rcsum() only for the outer
+headers. With CHECKSUM_COMPLETE the MAC header is missing from
+skb->csum, which no longer covers the whole packet as required.
+
+For a forwarded packet, ip6_forward() sets ip_summed to CHECKSUM_NONE with
+skb_forward_csum(), and End.DX2 does the same before sending the frame.
+When the packet is delivered on the same node, a raw socket with
+IPV6_CHECKSUM still reads skb->csum. With skb->csum computed by the device,
+the kernel can then log a "hw csum failure", as if the device had computed
+a wrong skb->csum.
+
+Use skb_push_rcsum(), which also calls skb_postpush_rcsum() for the MAC
+header.
+
+Found by manual code inspection of the skb->csum updates in the SRv6 code,
+and observed in a VM without kernel changes or error injection: with
+skb->csum computed by a tc ct action, a BPF tracing program on
+ip6_forward() shows skb->csum missing the MAC header. With this patch,
+skb->csum covers it. Also tested against the srv6 selftests, and with a
+ConnectX-6 Lx NIC (mlx5) that provides CHECKSUM_COMPLETE.
+
+Cc: stable+noautosel@kernel.org # never worked
+Fixes: 38ee7f2d4756 ("ipv6: sr: add support for encapsulation of L2 frames")
+Signed-off-by: Andrea Mayer <andrea.mayer@uniroma2.it>
+Reviewed-by: Hangbin Liu <liuhangbin@kylinos.cn>
+Link: https://patch.msgid.link/20261118150251.65-6-andrea.mayer@uniroma2.it
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit e75bae5fcf5a6212921cf6d77c9424d0020de11d)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv6/seg6_iptunnel.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/ipv6/seg6_iptunnel.c b/net/ipv6/seg6_iptunnel.c
+index e4ff2410803f9..c238e854fe1aa 100644
+--- a/net/ipv6/seg6_iptunnel.c
++++ b/net/ipv6/seg6_iptunnel.c
+@@ -449,7 +449,7 @@ static int seg6_do_srh(struct sk_buff *skb, struct dst_entry *cache_dst)
+ 			return -ENOMEM;
+ 
+ 		skb_mac_header_rebuild(skb);
+-		skb_push(skb, skb->mac_len);
++		skb_push_rcsum(skb, skb->mac_len);
+ 
+ 		if (tinfo->mode == SEG6_IPTUN_MODE_L2ENCAP)
+ 			err = __seg6_do_srh_encap(skb, tinfo->srh,
+-- 
+2.47.3
+

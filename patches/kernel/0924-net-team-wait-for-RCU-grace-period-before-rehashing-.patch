@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bilal Hashim <AeeSec@126.com>
+Date: Mon, 30 Nov 2026 16:52:19 +0800
+Subject: [PATCH] net: team: wait for RCU grace period before rehashing tx
+ ports
+
+In __reconstruct_port_hlist(), when a TX-enabled team port is disabled
+or removed, every subsequent TX-enabled port is unlinked from
+team->tx_en_port_hlist with hlist_del_rcu(&port->tx_hlist) and
+immediately re-inserted into another hash bucket with
+hlist_add_head_rcu(&port->tx_hlist, ...) without waiting for an RCU
+grace period.
+
+Reusing port->tx_hlist immediately after hlist_del_rcu() overwrites
+its next pointer while concurrent TX softirq readers in
+team_get_port_by_tx_index_rcu() may still be traversing the previous
+bucket under rcu_read_lock(). This can cause RCU readers to jump to
+another bucket, miss active ports, or loop indefinitely in TX softirq.
+
+All callers of __reconstruct_port_hlist() run in sleepable process
+context under team->lock. Unlink all affected ports first, wait for a
+single RCU grace period with synchronize_rcu() if any ports are being
+rehashed, and then update their tx_index and re-insert them into the
+hash table.
+
+Found by manual code inspection.
+
+Fixes: 3d249d4ca7d0 ("net: introduce ethernet teaming device")
+Cc: stable+noautosel@kernel.org # inspection-only fix, not observed
+Signed-off-by: Bilal Hashim <AeeSec@126.com>
+Reviewed-by: Jiri Pirko <jiri@nvidia.com>
+Link: https://patch.msgid.link/179602873965.13688.342290887566008585@126.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 9a8d0f5d720c26f329ef5da825dd0b546d5b66f9)
+[TL: adapt to 7.0 port->index/hlist naming in
+ __reconstruct_port_hlist()]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/team/team_core.c | 26 +++++++++++++++++++-------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/team/team_core.c b/drivers/net/team/team_core.c
+index b7e744ba77a5f..dab29c61b3aac 100644
+--- a/drivers/net/team/team_core.c
++++ b/drivers/net/team/team_core.c
+@@ -974,15 +974,27 @@ static void team_port_enable(struct team *team,
+ 
+ static void __reconstruct_port_hlist(struct team *team, int rm_index)
+ {
+-	int i;
+ 	struct team_port *port;
++	bool moved = false;
+ 
+-	for (i = rm_index + 1; i < team->en_port_count; i++) {
+-		port = team_get_port_by_index(team, i);
+-		hlist_del_rcu(&port->hlist);
+-		port->index--;
+-		hlist_add_head_rcu(&port->hlist,
+-				   team_port_index_hash(team, port->index));
++	list_for_each_entry(port, &team->port_list, list) {
++		if (port->index > rm_index) {
++			hlist_del_rcu(&port->hlist);
++			moved = true;
++		}
++	}
++
++	if (!moved)
++		return;
++
++	synchronize_rcu();
++
++	list_for_each_entry(port, &team->port_list, list) {
++		if (port->index > rm_index) {
++			port->index--;
++			hlist_add_head_rcu(&port->hlist,
++					   team_port_index_hash(team, port->index));
++		}
+ 	}
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anant Garg <anantxgarg@gmail.com>
+Date: Thu, 10 Dec 2026 17:59:36 +0530
+Subject: [PATCH] net/tls: update the TX fallback under tls_device_lock
+
+The reference taken by tls_device_down() keeps the context alive
+after tls_device_lock is dropped. The socket can be freed before the
+store to sk_validate_xmit_skb.
+
+Move the store before list_move(), while tls_device_lock is held.
+tls_device_queue_ctx_destruction() takes the same lock before
+dropping the socket's context reference.
+
+Fixes: c55dcdd435aa ("net/tls: Fix use-after-free after the TLS device goes down and up")
+Suggested-by: Jiayuan Chen <jiayuan.chen@linux.dev>
+Link: https://lore.kernel.org/netdev/e4f95848-0d39-4a0c-94e3-f1a418b807c2@linux.dev/
+Cc: stable@vger.kernel.org # backport after f08d8c1bb97c
+Signed-off-by: Anant Garg <anantxgarg@gmail.com>
+Link: https://patch.msgid.link/20261210122938.75109-2-anantxgarg@gmail.com
+Reviewed-by: Simon Horman <horms@kernel.org>
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+(cherry picked from commit 66ab6a36203d2baed4efe6321ec3dc24e0fbef30)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/tls/tls_device.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/net/tls/tls_device.c b/net/tls/tls_device.c
+index 465b61c24a09f..7ca5907a8479f 100644
+--- a/net/tls/tls_device.c
++++ b/net/tls/tls_device.c
+@@ -1345,18 +1345,18 @@ static int tls_device_down(struct net_device *netdev)
+ 		    !refcount_inc_not_zero(&ctx->refcount))
+ 			continue;
+ 
+-		list_move(&ctx->list, &list);
+-	}
+-	spin_unlock_irqrestore(&tls_device_lock, flags);
+-
+-	list_for_each_entry_safe(ctx, tmp, &list, list)	{
+-		bool free_ctx;
+-
+ 		/* Stop offloaded TX and switch to the fallback.
+ 		 * tls_is_skb_tx_device_offloaded will return false.
+ 		 */
+ 		WRITE_ONCE(ctx->sk->sk_validate_xmit_skb, tls_validate_xmit_skb_sw);
+ 
++		list_move(&ctx->list, &list);
++	}
++	spin_unlock_irqrestore(&tls_device_lock, flags);
++
++	list_for_each_entry_safe(ctx, tmp, &list, list)	{
++		bool free_ctx;
++
+ 		/* Stop the RX and TX resync.
+ 		 * tls_dev_resync must not be called after tls_dev_del.
+ 		 */
+-- 
+2.47.3
+

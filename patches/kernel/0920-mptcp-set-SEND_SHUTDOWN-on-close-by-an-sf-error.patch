@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Matthieu Baerts (NGI0)" <matttbe@kernel.org>
+Date: Tue, 15 Dec 2026 17:47:09 +0100
+Subject: [PATCH] mptcp: set SEND_SHUTDOWN on close by an sf error
+
+After a fallback to TCP, or during the MPC connection, an error on a
+subflow is propagated to the MPTCP socket, which moves to TCP_CLOSE.
+But sk_shutdown was not updated, while tcp_done() does it. A thread
+blocked in send() was then only woken up by the socket error: if
+another thread consumed it first, the sender went back to sleep, for
+good.
+
+Set SEND_SHUTDOWN here too, after the error, as tcp_done_with_error()
+does, not to have poll() reporting a close without error in between.
+Setting RCV_SHUTDOWN, as tcp_done() does, would change what recv()
+returns once the error has been consumed: this is left for net-next.
+
+This issue has been found by an AI code review agent, while fixing a
+similar issue, and confirmed with a reproducer: after a fallback to TCP,
+a thread reads and another one writes on the same socket, until the peer
+resets the connection. A part of the writers were then still blocked in
+send(), and none with TCP or with this patch.
+
+Fixes: 15cc10453398 ("mptcp: deliver ssk errors to msk")
+Cc: stable@vger.kernel.org
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261215-net-mptcp-misc-fixes-7-5-rc0-v1-4-39063154cdfb@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 765cf4824941c78d08c3543272e83ce06a4da06d)
+[TL: omit post-7.0 mptcp_pending_data_fin() context line]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/mptcp/protocol.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/net/mptcp/protocol.c b/net/mptcp/protocol.c
+index 23e0536be139f..5bada597aa6dd 100644
+--- a/net/mptcp/protocol.c
++++ b/net/mptcp/protocol.c
+@@ -851,9 +851,13 @@ static bool __mptcp_subflow_error_report(struct sock *sk, struct sock *ssk)
+ 	 * destroy the msk as needed.
+ 	 */
+ 	ssk_state = inet_sk_state_load(ssk);
+-	if (ssk_state == TCP_CLOSE && !sock_flag(sk, SOCK_DEAD))
+-		mptcp_set_state(sk, ssk_state);
+ 	WRITE_ONCE(sk->sk_err, -err);
++	if (ssk_state == TCP_CLOSE && !sock_flag(sk, SOCK_DEAD)) {
++		/* This barrier is coupled with smp_rmb() in mptcp_poll() */
++		smp_wmb();
++		WRITE_ONCE(sk->sk_shutdown, sk->sk_shutdown | SEND_SHUTDOWN);
++		mptcp_set_state(sk, ssk_state);
++	}
+ 
+ 	/* This barrier is coupled with smp_rmb() in mptcp_poll() */
+ 	smp_wmb();
+-- 
+2.47.3
+

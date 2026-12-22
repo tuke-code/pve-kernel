@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ahmad AG <ahmadag1001@gmail.com>
+Date: Sun, 1 Nov 2026 12:48:47 +0300
+Subject: [PATCH] net/packet: account user-triggered allocations to memcg
+
+A packet socket makes allocations whose size or count its user chooses
+without charging them to the user's memory cgroup: the blocks and block
+array of a PACKET_RX_RING or PACKET_TX_RING ring and the rx_owner_map
+of a TPACKET_V1/V2 RX ring, the PACKET_FANOUT group (about 1 MB with
+max_num_members = 65536), and one packet_mclist per
+PACKET_ADD_MEMBERSHIP entry. CAP_NET_RAW in a user namespace is enough
+to pin memory far beyond memory.max this way.
+
+Allocate them with GFP_KERNEL_ACCOUNT, as the AF_XDP rings do since
+commit b0057c68df71 ("xsk: account ring allocations to memcg"), and with
+__GFP_NOWARN where the size comes from user space, so that a ring or
+group that does not fit prints no allocation warning. Fixed-size
+per-socket state is left unaccounted.
+
+Reproducer, as uid 1000 in a memory cgroup with memory.max 16M, after
+unshare(CLONE_NEWUSER | CLONE_NEWNET): open 64 AF_PACKET sockets, give
+each a TPACKET_V2 RX ring of 8 blocks of 1 MB, mmap the rings and touch
+every block. MemFree drops by 526052 KB while memory.current grows by
+1280 KB. 256 fanout groups with max_num_members = 65536 (265144 KB used,
+512 KB charged) and 100 sockets with 2000 PACKET_MR_PROMISC entries each
+on lo (45220 KB used, 124 KB charged) behave the same. With this change
+all three are stopped by the cgroup's OOM killer. psock_fanout,
+psock_tpacket and psock_snd.sh pass before and after. Found by code
+inspection with the help of an LLM and reproduced on an unmodified
+kernel without error injection; tested in a QEMU guest with KASAN on
+net.
+
+The ring pages and rx_owner_map were never charged, the rest not since
+commit a9bb7e620efd ("memcg: only account kmem allocations marked as
+__GFP_ACCOUNT"). The Fixes commit let the user size the fanout array.
+
+Fixes: 9c661b0b8544 ("net/packet: make packet_fanout.arr size configurable up to 64K")
+Cc: <stable+noautosel@kernel.org> # changes memcg charging of existing packet rings; not stable material
+Signed-off-by: Ahmad AG <ahmadag1001@gmail.com>
+Reviewed-by: Willem de Bruijn <willemb@google.com>
+Link: https://patch.msgid.link/20261101094847.664612-1-ahmadag1001@gmail.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit f356e90de854a6c11fe0b7911921b5f05e894281)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/packet/af_packet.c | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/net/packet/af_packet.c b/net/packet/af_packet.c
+index c9a2e71772578..a50a0a487b54e 100644
+--- a/net/packet/af_packet.c
++++ b/net/packet/af_packet.c
+@@ -1789,7 +1789,8 @@ static int fanout_add(struct sock *sk, struct fanout_args *args)
+ 			/* legacy PACKET_FANOUT_MAX */
+ 			args->max_num_members = 256;
+ 		err = -ENOMEM;
+-		match = kvzalloc_flex(*match, arr, args->max_num_members);
++		match = kvzalloc_flex(*match, arr, args->max_num_members,
++				      GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+ 		if (!match)
+ 			goto out;
+ 		write_pnet(&match->net, sock_net(sk));
+@@ -3786,7 +3787,7 @@ static int packet_mc_add(struct sock *sk, struct packet_mreq_max *mreq)
+ 		goto done;
+ 
+ 	err = -ENOBUFS;
+-	i = kmalloc_obj(*i);
++	i = kmalloc_obj(*i, GFP_KERNEL_ACCOUNT);
+ 	if (i == NULL)
+ 		goto done;
+ 
+@@ -4509,7 +4510,7 @@ static void packet_free_tx_ring(struct sock *sk, struct pgv *pg_vec,
+ static char *alloc_one_pg_vec_page(unsigned long order)
+ {
+ 	char *buffer;
+-	gfp_t gfp_flags = GFP_KERNEL | __GFP_COMP |
++	gfp_t gfp_flags = GFP_KERNEL_ACCOUNT | __GFP_COMP |
+ 			  __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY;
+ 
+ 	buffer = (char *) __get_free_pages(gfp_flags, order);
+@@ -4517,7 +4518,8 @@ static char *alloc_one_pg_vec_page(unsigned long order)
+ 		return buffer;
+ 
+ 	/* __get_free_pages failed, fall back to vmalloc */
+-	buffer = vzalloc(array_size((1 << order), PAGE_SIZE));
++	buffer = __vcalloc(1 << order, PAGE_SIZE,
++			   GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+ 	if (buffer)
+ 		return buffer;
+ 
+@@ -4538,7 +4540,8 @@ static struct pgv *alloc_pg_vec(struct tpacket_req *req, int order, bool tx_ring
+ 	struct pgv *pg_vec;
+ 	int i;
+ 
+-	vec = kzalloc_flex(*vec, pg_vec, block_nr, GFP_KERNEL | __GFP_NOWARN);
++	vec = kzalloc_flex(*vec, pg_vec, block_nr,
++			   GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+ 	if (unlikely(!vec))
+ 		return NULL;
+ 	vec->order = order;
+@@ -4662,8 +4665,10 @@ static int packet_set_ring(struct sock *sk, union tpacket_req_u *req_u,
+ 			break;
+ 		default:
+ 			if (!tx_ring) {
+-				rx_owner_map = bitmap_alloc(req->tp_frame_nr,
+-					GFP_KERNEL | __GFP_NOWARN | __GFP_ZERO);
++				rx_owner_map =
++					bitmap_zalloc(req->tp_frame_nr,
++						      GFP_KERNEL_ACCOUNT |
++						      __GFP_NOWARN);
+ 				if (!rx_owner_map)
+ 					goto out_free_pg_vec;
+ 			}
+-- 
+2.47.3
+

@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Matthieu Baerts (NGI0)" <matttbe@kernel.org>
+Date: Tue, 15 Dec 2026 17:47:10 +0100
+Subject: [PATCH] mptcp: keep room for infinite map after fallback
+
+After an MP_FAIL, the infinite mapping is sent with the next data. If
+the MPTCP socket falls back to TCP in the meantime, e.g. after having
+received data without DSS, the size of the next skb is computed without
+room for the DSS option, as no MPTCP options are sent after a fallback.
+But this skb still carries the infinite mapping, with its DSS option:
+its segments are then bigger than the MTU, and dropped, while the next
+ones wait for them. The connection then stalls.
+
+Keep room for the DSS option while the infinite mapping is still to be
+sent, when computing the MSS. This room is only kept until the skb
+carrying the infinite mapping is created, not until it is acked: an MSS
+decrease in between, e.g. after a PMTU drop, is unlikely right after an
+MP_FAIL, and this connection would then stall as with a PMTU black hole.
+
+This issue has been found by Sashiko, while reviewing commit
+b1be7850ce93 ("mptcp: send the infinite map in a single segment"), and
+confirmed with a new Packetdrill test: an MP_FAIL is received before any
+data, then data without DSS. Without this patch, the infinite mapping
+was never sent:
+
+  dss_infinite_map_after_fallback_server.pkt:27: error handling packet: Timed out waiting for packet
+
+Fixes: 1e39e5a32ad7 ("mptcp: infinite mapping sending")
+Cc: stable@vger.kernel.org
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261215-net-mptcp-misc-fixes-7-5-rc0-v1-5-39063154cdfb@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 6358def5d52557254a5d0bc134ae875cfa0e3026)
+[TL: keep bool return value (true) in 7.0 mptcp_established_options()]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/mptcp/options.c  | 6 ++++--
+ net/mptcp/protocol.c | 4 ++--
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/net/mptcp/options.c b/net/mptcp/options.c
+index 4ecab84b631fc..937a271a9984d 100644
+--- a/net/mptcp/options.c
++++ b/net/mptcp/options.c
+@@ -911,9 +911,11 @@ bool mptcp_established_options(struct sock *sk, struct sk_buff *skb,
+ 	opts->suboptions = 0;
+ 
+ 	/* Force later mptcp_write_options(), but do not use any actual
+-	 * option space.
++	 * option space, except for an infinite mapping still to be sent.
+ 	 */
+-	if (unlikely(__mptcp_check_fallback(msk) && !mptcp_check_infinite_map(skb)))
++	if (unlikely(__mptcp_check_fallback(msk) &&
++		     !mptcp_check_infinite_map(skb) &&
++		     (skb || !subflow->send_infinite_map)))
+ 		return true;
+ 
+ 	if (unlikely(skb && TCP_SKB_CB(skb)->tcp_flags & TCPHDR_RST)) {
+diff --git a/net/mptcp/protocol.c b/net/mptcp/protocol.c
+index 5bada597aa6dd..a6e2287796987 100644
+--- a/net/mptcp/protocol.c
++++ b/net/mptcp/protocol.c
+@@ -1354,8 +1354,8 @@ static int mptcp_sendmsg_frag(struct sock *sk, struct sock *ssk,
+ 	info->mss_now = tcp_send_mss(ssk, &info->size_goal, info->flags);
+ 	copy = info->size_goal;
+ 
+-	/* After the fallback, the MSS no longer includes the DSS option of the
+-	 * infinite mapping: send it in a single segment.
++	/* Once the infinite mapping is sent, the MSS no longer includes its DSS
++	 * option: send it in a single segment.
+ 	 */
+ 	if (unlikely(mptcp_subflow_ctx(ssk)->send_infinite_map &&
+ 		     !mptcp_subflow_ctx(ssk)->old_data_pending))
+-- 
+2.47.3
+

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Geliang Tang <tanggeliang@kylinos.cn>
+Date: Tue, 15 Dec 2026 17:47:12 +0100
+Subject: [PATCH] mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint
+
+On passive TFO, the map_seq of the skb carrying the data from the SYN is
+set to -skb->len, computed on 32 bits, then shifted by ack_seq at the
+3rd ACK until commit f03afb3aeb9d ("mptcp: drop
+__mptcp_fastopen_gen_msk_ackseq()"). Either way, "ack_seq - map_seq" in
+mptcp_inq_hint() is above INT_MAX while this skb is queued, and
+SIOCINQ/FIONREAD/TCP_CM_INQ report INT_MAX. Since commit 7272d8131a9d
+("mptcp: add receive queue awareness in tcp_rcv_space_adjust()"), this
+also affects the receive buffer autotuning, in mptcp_rcv_space_adjust().
+
+This has been reproduced with a new Packetdrill test, checking SIOCINQ
+after the 3rd ACK, while the data received in the SYN are still queued:
+
+  server-tfo-inq.pkt:17: runtime error in ioctl call: Bad ioctl optval: expected: 500 actual: 2147483647
+
+Use mptcp_data_avail() (bytes_received - bytes_consumed) instead. With
+it, the DATA_FIN is no longer counted while data are queued: SIOCINQ
+then reports the number of bytes to read, as TCP does. TCP_CM_INQ, using
+the same helper, no longer counts it either in this case, unlike TCP.
+
+Counting the DATA_FIN in TCP_CM_INQ requires more modifications, which
+will be done in net-next. Omitting it for the moment is fine: the hint
+is only one byte lower than with TCP while data are queued, and it still
+reports 1 once only the DATA_FIN is left, as TCP does to tell userspace
+to continue reading until the EOF.
+
+Note for the backports: a conflict is expected in v6.6, because commit
+9426ce476a70 ("mptcp: annotate lockless access for RX path fields") is
+not in this version. It can be resolved by using mptcp_data_avail() the
+same way: this helper and the accounting of the TFO data are available
+there too.
+
+Fixes: 36b122baf6a8 ("mptcp: add subflow_v(4,6)_send_synack()")
+Cc: stable@vger.kernel.org
+Signed-off-by: Geliang Tang <tanggeliang@kylinos.cn>
+Co-developed-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261215-net-mptcp-misc-fixes-7-5-rc0-v1-7-39063154cdfb@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 4d7816260f9ed2a6bba0f87ee1f2a69e80bc139e)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/mptcp/protocol.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/mptcp/protocol.c b/net/mptcp/protocol.c
+index 56678027550d6..a5bfc18f572d8 100644
+--- a/net/mptcp/protocol.c
++++ b/net/mptcp/protocol.c
+@@ -2344,7 +2344,7 @@ static unsigned int mptcp_inq_hint(const struct sock *sk)
+ 
+ 	skb = skb_peek(&sk->sk_receive_queue);
+ 	if (skb) {
+-		u64 hint_val = READ_ONCE(msk->ack_seq) - MPTCP_SKB_CB(skb)->map_seq;
++		u64 hint_val = mptcp_data_avail(msk);
+ 
+ 		if (hint_val >= INT_MAX)
+ 			return INT_MAX;
+-- 
+2.47.3
+

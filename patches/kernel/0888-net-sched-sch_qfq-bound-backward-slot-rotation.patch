@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lin Jiapeng <jiapenglin@tencent.com>
+Date: Wed, 2 Dec 2026 17:18:43 +0800
+Subject: [PATCH] net/sched: sch_qfq: bound backward slot rotation
+
+QFQ+ rotates a group's occupied-slot bitmap when an older aggregate start
+time requires a backward adjustment. TencentOS Corvus AI found that a
+crafted QFQ configuration and packet sequence can corrupt this state and
+crash the kernel.
+
+An unserviced group can retain an old finish time while q->V advances.
+qfq_update_start() may copy that timestamp to an aggregate reactivated in
+a nonempty group. The resulting rotation does not account for the highest
+occupied slot, so it can move offsets beyond QFQ_MAX_SLOTS, lose bitmap
+bits, or alias distinct logical offsets onto one hlist. These are old
+timestamps on live aggregates, so flushing them would discard valid
+scheduling state. A later class change removes such an aggregate and
+clears bits beyond full_slots, leading to this report:
+
+  [   33.849150] BUG: KASAN: slab-out-of-bounds in qfq_choose_next_agg+0xd04/0xd90
+  [   33.849700] Read of size 8 at addr ff11000103386010 by task repro/72
+  [   33.850270] CPU: 0 UID: 1000 PID: 72 Comm: repro Not tainted 7.4.0-rc4 #1 PREEMPT(lazy)
+  [   33.850622] Call Trace:
+  [   33.851402] qfq_choose_next_agg+0xd04/0xd90
+  [   33.851494] qfq_dequeue+0x365/0x14b0
+  [   33.851647] qdisc_peek_dequeued+0x91/0x280
+  [   33.851725] tbf_dequeue+0x91/0xcd0
+  [   33.851813] __qdisc_run+0x184/0x1830
+  [   33.851908] __dev_queue_xmit+0x27f7/0x3a50
+  [   33.852797] packet_sendmsg+0x2270/0x4dd0
+  [   33.853363] __sys_sendto+0x430/0x480
+  [   33.853674] __x64_sys_sendto+0xe0/0x1c0
+  [   33.854150] do_syscall_64+0x108/0x600
+  [   33.854412] entry_SYSCALL_64_after_hwframe+0x77/0x7f
+  [   33.858951] Kernel panic - not syncing: KASAN: panic_on_warn set ...
+
+Bound backward rotation using the highest occupied bit. If the decrease
+exceeds the available headroom, advance the activating aggregate's S, F,
+and rounded start time by the same slot-aligned delta before rotating.
+This keeps occupied offsets within the bitmap and slot array, preserves
+F-S and the logical-to-physical mapping, and leaves representable
+rotations unchanged.
+
+With CONFIG_NET_SCH_QFQ, CONFIG_NET_SCH_TBF, CONFIG_VETH, and KASAN
+enabled, an unprivileged user that can create user and network namespaces
+can reproduce this in a single-vCPU guest. The reproducer creates veth
+with TBF above QFQ, uses packet sends and class changes to force the
+rotation and remove displaced aggregates, then sends more packets to
+select the corrupted group. No race or heap grooming is required. The
+recorded unfixed KASAN kernel panicked in qfq_choose_next_agg(); the
+fixed kernel completed the same sequence.
+
+Fixes: 462dbc9101ac ("pkt_sched: QFQ Plus: fair-queueing service at DRR cost")
+Cc: stable+noautosel@kernel.org # requires root-in-netns
+Reported-by: TencentOS Corvus AI <corvus@tencent.com>
+Signed-off-by: Lin Jiapeng <jiapenglin@tencent.com>
+Link: https://patch.msgid.link/20261202091853.78490-1-ljp1205831794@gmail.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 00f3452069c904ab529a0ba0aba07202c25d9dd8)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/sched/sch_qfq.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/net/sched/sch_qfq.c b/net/sched/sch_qfq.c
+index cdc4e52c1c0ec..dd9e99eac0641 100644
+--- a/net/sched/sch_qfq.c
++++ b/net/sched/sch_qfq.c
+@@ -843,9 +843,9 @@ static void qfq_make_eligible(struct qfq_sched *q)
+  * The index of the slot in which the input aggregate agg is to be
+  * inserted must not be higher than QFQ_MAX_SLOTS-2. There is a '-2'
+  * and not a '-1' because the start time of the group may be moved
+- * backward by one slot after the aggregate has been inserted, and
+- * this would cause non-empty slots to be right-shifted by one
+- * position.
++ * backward after the aggregate has been inserted, and this would cause
++ * non-empty slots to be right-shifted. Backward rotation is separately
++ * bounded so that every occupied slot stays below QFQ_MAX_SLOTS.
+  *
+  * QFQ+ fully satisfies this bound to the slot index if the parameters
+  * of the classes are not changed dynamically, and if QFQ+ never
+@@ -965,7 +965,8 @@ static struct qfq_aggregate *qfq_slot_scan(struct qfq_group *grp)
+  * because we use ffs() to find the first non-empty slot.
+  * This covers decreases in the group's start time, but what about
+  * increases of the start time ?
+- * Here too we should make sure that i is less than 32
++ * The caller keeps every occupied slot below QFQ_MAX_SLOTS after the
++ * shift, preserving the one-to-one mapping between bits and bucket lists.
+  */
+ static void qfq_slot_rotate(struct qfq_group *grp, u64 roundedS)
+ {
+@@ -1300,7 +1301,8 @@ static int qfq_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+ static void qfq_schedule_agg(struct qfq_sched *q, struct qfq_aggregate *agg)
+ {
+ 	struct qfq_group *grp = agg->grp;
+-	u64 roundedS;
++	u64 roundedS, slot;
++	unsigned int max_back;
+ 	int s;
+ 
+ 	roundedS = qfq_round_down(agg->S, grp->slot_shift);
+@@ -1318,6 +1320,17 @@ static void qfq_schedule_agg(struct qfq_sched *q, struct qfq_aggregate *agg)
+ 		if (!qfq_gt(grp->S, agg->S))
+ 			goto skip_update;
+ 
++		slot = (grp->S - roundedS) >> grp->slot_shift;
++		max_back = QFQ_MAX_SLOTS - 1 - __fls(grp->full_slots);
++		if (unlikely(slot > max_back)) {
++			u64 deltaS = grp->S - roundedS -
++				((u64)max_back << grp->slot_shift);
++
++			agg->S += deltaS;
++			agg->F += deltaS;
++			roundedS += deltaS;
++		}
++
+ 		/* create a slot for this agg->S */
+ 		qfq_slot_rotate(grp, roundedS);
+ 		/* group was surely ineligible, remove */
+-- 
+2.47.3
+

@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kuniyuki Iwashima <kuniyu@google.com>
+Date: Mon, 7 Dec 2026 08:59:21 +0900
+Subject: [PATCH] tcp: Don't call fl6_update_dst() for non-NULL dst in
+ inet6_csk_route_req().
+
+When Source Routing option is set, fl6_update_dst() overwrites
+fl6->daddr with the next hop address and returns the original
+final destination address.
+
+ip6_dst_lookup_flow() receives the final daddr and restores
+fl6->daddr.
+
+Since the cited commit, inet6_csk_route_req() no longer calls
+ip6_dst_lookup_flow() if dst is not NULL.
+
+When tcp_get_cookie_sock() creates a child socket, it caches
+a wrong destination (the first hop address) if Source Routing
+is used.
+
+Let's call fl6_update_dst() only when ip6_dst_lookup_flow()
+is called in inet6_csk_route_req().
+
+The issue can be reproduced with the script below:
+
+  --ip_version=ipv6
+  `sysctl -q net.ipv4.tcp_syncookies=2`
+  +0 socket(..., SOCK_STREAM, IPPROTO_TCP) = 3
+  +0 setsockopt(3, SOL_SOCKET, SO_REUSEADDR, [1], 4) = 0
+  +0 bind(3, ..., ...) = 0
+  +0 listen(3, 1) = 0
+  +0 < S 0:0(0) win 65535 <mss 1440>
+  +0 > S. 0:0(0) ack 1 <mss 1440>
+  +0 setsockopt(3, SOL_IPV6, 57, "\x00\x02\x04\x00\x00\x00\x00\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02", 24) = 0
+  +0 `sysctl -q net.core.optmem_max=0`
+  +0 < . 1:1(0) ack 1 win 65535
+  +0 accept(3, ..., ...) = 4
+  +0 setsockopt(4, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+  +0 write(4, ..., 100) = 100
+  //+0 > P. 1:101(100) ack 1
+  +0 %{assert tcpi_data_segs_out == 1 and tcpi_bytes_sent == 100}%
+  +0 setsockopt(4, SOL_IPV6, IPV6_TCLASS, [4], 4) = 0
+  +0 write(4, ..., 100) = 100
+  +0 > [tos 0x04] P. 101:201(100) ack 1
+
+It sets SRv6 Routing Header (IPV6_RTHDR = 57, IPV6_SRCRT_TYPE_4 = 4)
+with waypoint segment[0] = 2001:db8::2 and net.core.optmem_max to 0.
+This is done after SYN+ACK because packetdrill does not parse SRv6
+header.
+
+Without this patch, packetdrill only sees the second 100 bytes
+(101:201) because the first 100 bytes (1:101) is sent to 2001:db8::2
+(the default final dst is 2001:db8::1).
+
+Fixes: a6eee39cc2b9 ("tcp: populate inet->cork.fl.u.ip6 in tcp_v6_syn_recv_sock()")
+Cc: stable+noautosel@kernel.org # edge case, recoverable
+Signed-off-by: Kuniyuki Iwashima <kuniyu@google.com>
+Link: https://patch.msgid.link/20261206235925.1399136-1-kuniyu@google.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit b7b90487e6b48ed043d6f2f6b44f78d9401ca6ad)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv6/inet6_connection_sock.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/net/ipv6/inet6_connection_sock.c b/net/ipv6/inet6_connection_sock.c
+index 11fc2f7de2fe9..f84c0583c20dc 100644
+--- a/net/ipv6/inet6_connection_sock.c
++++ b/net/ipv6/inet6_connection_sock.c
+@@ -32,14 +32,10 @@ struct dst_entry *inet6_csk_route_req(const struct sock *sk,
+ {
+ 	const struct inet_request_sock *ireq = inet_rsk(req);
+ 	const struct ipv6_pinfo *np = inet6_sk(sk);
+-	struct in6_addr *final_p, final;
+ 
+ 	memset(fl6, 0, sizeof(*fl6));
+ 	fl6->flowi6_proto = proto;
+ 	fl6->daddr = ireq->ir_v6_rmt_addr;
+-	rcu_read_lock();
+-	final_p = fl6_update_dst(fl6, rcu_dereference(np->opt), &final);
+-	rcu_read_unlock();
+ 	fl6->saddr = ireq->ir_v6_loc_addr;
+ 	fl6->flowi6_oif = ireq->ir_iif;
+ 	fl6->flowi6_mark = ireq->ir_mark;
+@@ -49,6 +45,12 @@ struct dst_entry *inet6_csk_route_req(const struct sock *sk,
+ 	security_req_classify_flow(req, flowi6_to_flowi_common(fl6));
+ 
+ 	if (!dst) {
++		struct in6_addr *final_p, final;
++
++		rcu_read_lock();
++		final_p = fl6_update_dst(fl6, rcu_dereference(np->opt), &final);
++		rcu_read_unlock();
++
+ 		dst = ip6_dst_lookup_flow(sock_net(sk), sk, fl6, final_p);
+ 		if (IS_ERR(dst))
+ 			return NULL;
+-- 
+2.47.3
+

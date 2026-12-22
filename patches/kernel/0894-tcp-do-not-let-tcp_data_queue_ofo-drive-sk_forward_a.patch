@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Eric Dumazet <edumazet@kernel.org>
+Date: Wed, 16 Dec 2026 13:04:03 +0100
+Subject: [PATCH] tcp: do not let tcp_data_queue_ofo() drive sk_forward_alloc
+ negative
+
+tcp_data_queue_ofo() reserves memory for the incoming skb with
+tcp_try_rmem_schedule(), but only charges it with skb_set_owner_r()
+at the end of the function.
+
+In between, skbs from the out of order queue that are covered by
+the new skb are freed. Since sk_mem_uncharge() reclaims eagerly,
+sock_rfree() can give back to the protocol the pages that were
+reserved for the new skb, leaving less than one page
+in sk->sk_forward_alloc.
+
+Charging the new skb then makes sk->sk_forward_alloc negative.
+
+A negative sk_forward_alloc then confuses tcp_wmem_schedule(), which
+can return a negative length to tcp_sendmsg_locked(), triggering
+a WARN_ON_ONCE(bytes > INT_MAX) in check_copy_size():
+
+WARNING: ./include/linux/ucopysize.h:57 at tcp_sendmsg_locked+0x1150/0x13a0
+Call Trace:
+ <TASK>
+ tcp_sendmsg+0x2f/0x50
+ __sys_sendto+0x20f/0x230
+ __x64_sys_sendto+0x24/0x30
+ do_syscall_64+0x91/0x550
+ entry_SYSCALL_64_after_hwframe+0x76/0x7e
+
+Call sk_forced_mem_schedule() before charging the skb, as done
+in tcp_collapse() in commit 031c403d13e5 ("tcp: do not let
+tcp_collapse() drive sk_forward_alloc negative").
+
+The report does not state how the issue was discovered. It came with
+a C reproducer using socket filters to drop selected segments, so that
+a retransmit replaces a smaller skb in the out of order queue while
+the host is close to the tcp_mem limit. Running it in a virtme-ng
+guest, on an unmodified kernel and without error injection, showed
+sk_forward_alloc at -17235 in SO_MEMINFO, followed by the warning above.
+
+With this patch, three runs of the same reproducer showed a positive
+sk_forward_alloc and no warning.
+
+Fixes: 4890b686f408 ("net: keep sk->sk_forward_alloc as small as possible")
+Cc: stable@vger.kernel.org
+Reported-by: Manas <manas@hacktron.ai>
+Signed-off-by: Eric Dumazet <edumazet@kernel.org>
+Reviewed-by: Kuniyuki Iwashima <kuniyu@google.com>
+Link: https://patch.msgid.link/20261216120404.199298-2-edumazet@kernel.org
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 785ec58260d28c520bcb18859a68ff3f951a2276)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/ipv4/tcp_input.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index 24956d1d63686..c1c5ab7236af9 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -5615,6 +5615,11 @@ static void tcp_data_queue_ofo(struct sock *sk, struct sk_buff *skb)
+ 		if (tcp_is_sack(tp))
+ 			tcp_grow_window(sk, skb, false);
+ 		skb_condense(skb);
++		/* Covered skbs were freed after our reservation, and
++		 * sk_mem_reclaim() might have consumed it.
++		 * Make sure sk->sk_forward_alloc can not become negative.
++		 */
++		sk_forced_mem_schedule(sk, skb->truesize);
+ 		skb_set_owner_r(skb, sk);
+ 	}
+ 	/* Net growth: coalescing can charge nothing, and covered skbs
+-- 
+2.47.3
+

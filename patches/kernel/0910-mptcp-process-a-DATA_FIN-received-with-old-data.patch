@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Matthieu Baerts (NGI0)" <matttbe@kernel.org>
+Date: Tue, 15 Dec 2026 17:47:07 +0100
+Subject: [PATCH] mptcp: process a DATA_FIN received with old data
+
+A DATA_FIN received in a DSS option with a data mapping, or without data
+in the middle of a mapping, is recorded by get_mapping_status(), but its
+processing was left to the code moving the mapped data to the MPTCP
+socket. If this data is old, e.g. the last data retransmitted at the
+MPTCP level with the DATA_FIN, it is discarded at the subflow level, and
+never moved to the MPTCP socket: the DATA_FIN is then not processed,
+while ack_seq has already reached it. Later retransmissions of this
+DATA_FIN are ignored too, as it has already been recorded: the peer
+might then never get a DATA_ACK for it, and the reader the end of file.
+
+This issue was causing a subtest from mptcp_connect_mmap.sh to fail,
+after a spurious MPTCP-level retransmission from the client
+(MPTCPRetrans on the client, DuplicateData on the server). The server
+had received all the data, its ack_seq being at the DSN of the
+DATA_FIN, which was retransmitted 9 times by the client, still in
+FIN-WAIT-1:
+
+  26 ns2 MPTCP -> ns4 (dead:beef:3::1:10023) MPTCP     timeout
+  (...)
+  mptcp ESTAB (...) rcv_nxt:17234557033099169620 (...)
+  (...)
+  mptcp FIN-WAIT-1 (...) write_seq:17234557033099169621 snd_una:17234557033099169620 (...) retransmits:9 (...)
+  (...)
+  (duration 61384ms) [FAIL] client exit code 143, server 143
+
+The root cause has been confirmed with new Packetdrill tests: data is
+received, then the same data again at the MPTCP level, with the DATA_FIN
+in the same DSS option, or in a DSS option without data, in the middle
+of this mapping. Without this patch, the DATA_FIN was never acked:
+
+  dss_fin_after_old_data_server.pkt:23: error handling packet: Timed out waiting for packet
+  dss_fin_mid_old_mapping_server.pkt:22: error handling packet: Timed out waiting for packet
+
+To fix this, schedule the worker when this DATA_FIN is recorded, as it
+is already done for a DATA_FIN without data outside a mapping:
+mptcp_check_data_fin() then processes it if ack_seq has already reached
+it. If not, it is still processed once the data before it is moved to
+the MPTCP socket.
+
+Fixes: 43b54c6ee382 ("mptcp: Use full MPTCP-level disconnect state machine")
+Cc: stable@vger.kernel.org
+Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>
+Link: https://patch.msgid.link/20261215-net-mptcp-misc-fixes-7-5-rc0-v1-2-39063154cdfb@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit a6cccc9efde076f298be407ce354a63d228e94dc)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/mptcp/subflow.c | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/net/mptcp/subflow.c b/net/mptcp/subflow.c
+index df6ad1cdcfe39..76c0b63d9944d 100644
+--- a/net/mptcp/subflow.c
++++ b/net/mptcp/subflow.c
+@@ -1243,6 +1243,10 @@ static enum mapping_status get_mapping_status(struct sock *ssk,
+ 			bool updated = mptcp_update_rcv_data_fin(msk, mpext->data_seq,
+ 								 mpext->dsn64);
+ 			pr_debug("DATA_FIN with no payload seq=%llu\n", mpext->data_seq);
++			/* The current mapping, if any, can be old: not moved */
++			if (updated)
++				mptcp_schedule_work((struct sock *)msk);
++
+ 			if (subflow->map_valid) {
+ 				/* A DATA_FIN might arrive in a DSS
+ 				 * option before the previous mapping
+@@ -1253,9 +1257,6 @@ static enum mapping_status get_mapping_status(struct sock *ssk,
+ 				return MAPPING_OK;
+ 			}
+ 
+-			if (updated)
+-				mptcp_schedule_work((struct sock *)msk);
+-
+ 			return MAPPING_DATA_FIN;
+ 		}
+ 
+@@ -1267,7 +1268,9 @@ static enum mapping_status get_mapping_status(struct sock *ssk,
+ 		if (!mpext->dsn64)
+ 			data_fin_seq &= GENMASK_ULL(31, 0);
+ 
+-		mptcp_update_rcv_data_fin(msk, data_fin_seq, mpext->dsn64);
++		/* The mapped data can be old, and then not moved to the msk */
++		if (mptcp_update_rcv_data_fin(msk, data_fin_seq, mpext->dsn64))
++			mptcp_schedule_work((struct sock *)msk);
+ 		pr_debug("DATA_FIN with mapping seq=%llu dsn64=%d\n",
+ 			 data_fin_seq, mpext->dsn64);
+ 
+-- 
+2.47.3
+
