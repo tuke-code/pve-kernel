@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+Date: Tue, 10 Nov 2026 23:03:32 +0800
+Subject: [PATCH] ata: libahci_platform: reject invalid port numbers
+
+ahci_platform_get_firmware() reads the "reg" property of every child
+node of the AHCI controller and uses the value as an index into
+hpriv->saved_port_cap[], which has AHCI_MAX_PORTS (32) entries, without
+checking it first.
+
+ahci_platform_get_resources() checks the same property against
+hpriv->nports, but only in its own loop, and hpriv->nports is itself
+clamped to AHCI_MAX_PORTS.  A device tree describing a port with a
+"reg" value of 32 or more therefore reaches
+ahci_platform_get_firmware(), where the "hba-port-cap" property is then
+written past the end of the array.  Values just above the end corrupt
+the following fields of struct ahci_host_priv, larger ones write outside
+of the devres allocation.
+
+Apply the same validity check as the resource loop and skip such child
+nodes.  That loop has already reported the invalid port number, so do
+not print a second warning.
+
+Fixes: 18ee7c49f75b ("ata: ahci: Introduce firmware-specific caps initialization")
+Cc: stable@vger.kernel.org
+Signed-off-by: Shao Mingyin <shao.mingyin@zte.com.cn>
+Reviewed-by: Damien Le Moal <dlemoal@kernel.org>
+Link: https://lore.kernel.org/r/20261110230332609vrNKZhiIS1EGJIhlnmX1-@zte.com.cn
+Signed-off-by: Niklas Cassel <cassel@kernel.org>
+(cherry picked from commit 97e019c2a9b893b37d4767777d9f77d735cc2678)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/ata/libahci_platform.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/ata/libahci_platform.c b/drivers/ata/libahci_platform.c
+index df588a928cc1b..f311f943020b0 100644
+--- a/drivers/ata/libahci_platform.c
++++ b/drivers/ata/libahci_platform.c
+@@ -434,6 +434,10 @@ static int ahci_platform_get_firmware(struct ahci_host_priv *hpriv,
+ 		if (of_property_read_u32(child, "reg", &port))
+ 			return -EINVAL;
+ 
++		/* Already reported by ahci_platform_get_resources() */
++		if (port >= hpriv->nports)
++			continue;
++
+ 		if (!of_property_read_u32(child, "hba-port-cap", &hpriv->saved_port_cap[port]))
+ 			hpriv->saved_port_cap[port] &= PORT_CMD_CAP;
+ 	}
+-- 
+2.47.3
+

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jingyi Sun <1045704958@qq.com>
+Date: Mon, 14 Dec 2026 21:13:15 +0800
+Subject: [PATCH] ata: libata-transport: avoid 32-bit overflow in
+ ata_show_ering()
+
+In ata_show_ering(), rem is a u32 remainder in [0, HZ - 1] and
+NSEC_PER_SEC is 1000000000L. On 32-bit architectures where long is
+32 bits, rem * NSEC_PER_SEC overflows 32-bit arithmetic for every
+rem >= 5 (95% of timestamps at HZ=100, 98% at HZ=250, and 99.5% at
+HZ=1000) before dividing by HZ.
+
+For example, at HZ=100 with rem=50 (0.500000000 s), the wrapped value
+prints 027553597 instead of 500000000.
+
+Widen rem to u64, use div_u64(), and update the format specifier to
+"[%5llu.%09llu]" so the sub-second nanosecond field is computed and
+printed accurately on 32-bit architectures.
+
+Fixes: f3f99d37e668 ("ata: fix "ering" sysfs time printing")
+Cc: stable@vger.kernel.org
+Signed-off-by: Jingyi Sun <1045704958@qq.com>
+Signed-off-by: Damien Le Moal <dlemoal@kernel.org>
+(cherry picked from commit c90dbdb2200916d7860a8be8e1936f3ee6786d9b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/ata/libata-transport.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/ata/libata-transport.c b/drivers/ata/libata-transport.c
+index 2099d94c4f688..50ca8d584ad51 100644
+--- a/drivers/ata/libata-transport.c
++++ b/drivers/ata/libata-transport.c
+@@ -412,8 +412,8 @@ static int ata_show_ering(struct ata_ering_entry *ent, void *void_arg)
+ 
+ 	seconds = div_u64_rem(ent->timestamp, HZ, &rem);
+ 	arg->written += sprintf(arg->buf + arg->written,
+-				"[%5llu.%09lu]", seconds,
+-				rem * NSEC_PER_SEC / HZ);
++				"[%5llu.%09llu]", seconds,
++				div_u64((u64)rem * NSEC_PER_SEC, HZ));
+ 	arg->written += get_ata_err_names(ent->err_mask,
+ 					  arg->buf + arg->written);
+ 	return 0;
+-- 
+2.47.3
+

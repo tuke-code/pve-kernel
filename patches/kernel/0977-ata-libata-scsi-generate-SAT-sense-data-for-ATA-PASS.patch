@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+Date: Sat, 14 Nov 2026 01:56:31 +0800
+Subject: [PATCH] ata: libata-scsi: generate SAT sense data for ATA
+ PASS-THROUGH(32)
+
+ata_scsi_qc_complete() only recognizes ATA PASS-THROUGH(12) and (16).
+The 32-byte form takes the ordinary completion path, so CK_COND is
+ignored and errors lack the ATA Status Return descriptor. Successful
+commands with CK_COND set therefore complete GOOD instead of returning
+CHECK CONDITION with the ATA register values.
+
+Recognize ATA PASS-THROUGH(32) by its service action and read CK_COND
+from byte 11 instead of byte 2, which belongs to the variable-length
+CDB header.
+
+Fixes: b1ffbf854e08 ("libata: Support for an ATA PASS-THROUGH(32) command.")
+Cc: stable@vger.kernel.org
+Reviewed-by: Damien Le Moal <dlemoal@kernel.org>
+Signed-off-by: Shao Mingyin <shao.mingyin@zte.com.cn>
+Link: https://lore.kernel.org/r/20261114015631783qLqT7vW5WFvIIlzpzEygX@zte.com.cn
+Signed-off-by: Niklas Cassel <cassel@kernel.org>
+(cherry picked from commit bee1c8725979ff14b0d872d2c8e760d13430b78a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/ata/libata-scsi.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/ata/libata-scsi.c b/drivers/ata/libata-scsi.c
+index b10fafbbf2476..0dd3ff3b8e180 100644
+--- a/drivers/ata/libata-scsi.c
++++ b/drivers/ata/libata-scsi.c
+@@ -1821,9 +1821,12 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd *qc)
+ 	struct ata_link *link = qc->dev->link;
+ 	struct scsi_cmnd *cmd = qc->scsicmd;
+ 	u8 *cdb = cmd->cmnd;
++	u16 cdb_offset = cdb[0] == VARIABLE_LENGTH_CMD ? 9 : 0;
+ 	bool have_sense = qc->flags & ATA_QCFLAG_SENSE_VALID;
+-	bool is_ata_passthru = cdb[0] == ATA_16 || cdb[0] == ATA_12;
+-	bool is_ck_cond_request = cdb[2] & 0x20;
++	bool is_ata_passthru = cdb[0] == ATA_16 || cdb[0] == ATA_12 ||
++		(cdb[0] == VARIABLE_LENGTH_CMD &&
++		 get_unaligned_be16(&cdb[8]) == ATA_32);
++	bool is_ck_cond_request = cdb[2 + cdb_offset] & 0x20;
+ 	bool is_error = qc->err_mask != 0;
+ 
+ 	/* For ATA pass thru (SAT) commands, generate a sense block if
+-- 
+2.47.3
+

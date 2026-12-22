@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Niklas Cassel <cassel@kernel.org>
+Date: Tue, 10 Nov 2026 14:56:16 +0100
+Subject: [PATCH] ata: libahci: Stop the SW activity blink timers on port
+ suspend
+
+The SW activity blink timers are not stopped when a port is suspended.
+Every command goes through ahci_qc_issue() -> ahci_sw_activity(), so
+with SW activity enabled, a blink timer can still be pending when
+ahci_port_suspend() runs, e.g. armed by the commands issued just before
+it, and ahci_sw_activity_blink() re-arms it as long as there was
+activity.
+
+If the timer fires while the port is suspended, ahci_sw_activity_blink()
+-> ahci_transmit_led_message() -> ahci_rpm_get_port() calls
+pm_runtime_get_sync() from timer softirq context, and the EM registers
+of a suspended controller get written. If the port is resumed while the
+timer is still pending, ahci_port_resume() -> ahci_start_port() ->
+ahci_init_sw_activity() calls timer_setup() on a timer that is still
+queued in the timer wheel, corrupting it.
+
+Stop the timers in ahci_port_suspend(). Use timer_delete_sync() rather
+than timer_shutdown_sync(): the timers are only stopped until the port
+is resumed, while timer_shutdown_sync() is meant for timers that are
+torn down for good.
+
+Fixes: 18f7ba4c2f4b ("libata/ahci: enclosure management support")
+Cc: stable@vger.kernel.org
+Link: https://lore.kernel.org/r/20261110135615.291884-2-cassel@kernel.org
+Signed-off-by: Niklas Cassel <cassel@kernel.org>
+(cherry picked from commit 3cf33dcb47b13185954a27a4ea9318417e114542)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/ata/libahci.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/ata/libahci.c b/drivers/ata/libahci.c
+index 5665b07632dcf..f2b9adf9d64d4 100644
+--- a/drivers/ata/libahci.c
++++ b/drivers/ata/libahci.c
+@@ -2489,8 +2489,21 @@ static void ahci_handle_s2idle(struct ata_port *ap)
+ 
+ static int ahci_port_suspend(struct ata_port *ap, pm_message_t mesg)
+ {
++	struct ahci_port_priv *pp = ap->private_data;
+ 	const char *emsg = NULL;
+-	int rc;
++	int rc, i;
++
++	/*
++	 * Stop the SW activity blink timers, so that they cannot fire while
++	 * the port is suspended. ahci_init_sw_activity() sets them up again
++	 * on resume.
++	 */
++	for (i = 0; i < EM_MAX_SLOTS; i++) {
++		struct ahci_em_priv *emp = &pp->em_priv[i];
++
++		if (emp->timer.function)
++			timer_delete_sync(&emp->timer);
++	}
+ 
+ 	rc = ahci_deinit_port(ap, &emsg);
+ 	if (rc == 0)
+-- 
+2.47.3
+

@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+Date: Tue, 15 Dec 2026 16:37:12 +0800
+Subject: [PATCH] ata: libata: fix lba_28_ok()/lba_48_ok() overflow
+
+lba_28_ok() and lba_48_ok() check the end of a transfer with an addition
+that can wrap.  A READ(16) or WRITE(16) command submitted through SG_IO
+can carry any 64-bit LBA, so an out-of-range block can pass the check and
+then be encoded into the ATA taskfile registers with the high bits
+dropped.  For example, the non-NCQ LBA28 path accepts block U64_MAX with
+a one-sector transfer and encodes LBA 0x0fffffff, which is valid data on
+a disk of at least 128 GiB.
+
+Reject the starting block when it is already outside the addressable
+range, then check the end of the transfer as before.  This keeps the
+existing endpoint and sector-count limits and only rejects requests that
+would have wrapped.
+
+Fixes: c6a33e2464ed ("[PATCH] libata CHS: LBA28/LBA48 optimization (revise #6)")
+Fixes: 97b697a11b07 ("[libata] LBA28/LBA48 off-by-one bug in ata.h")
+Cc: stable@vger.kernel.org
+Signed-off-by: Shao Mingyin <shao.mingyin@zte.com.cn>
+Signed-off-by: Damien Le Moal <dlemoal@kernel.org>
+(cherry picked from commit 83264369f1ff6e6ae52d2fe3e9dda6d34a003b5d)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ include/linux/ata.h | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/ata.h b/include/linux/ata.h
+index 8fd48bcb2a46c..eae864bcb80c4 100644
+--- a/include/linux/ata.h
++++ b/include/linux/ata.h
+@@ -1033,13 +1033,17 @@ static inline bool ata_ok(u8 status)
+ static inline bool lba_28_ok(u64 block, u32 n_block)
+ {
+ 	/* check the ending block number: must be LESS THAN 0x0fffffff */
+-	return ((block + n_block) < ((1 << 28) - 1)) && (n_block <= ATA_MAX_SECTORS);
++	return (block < ((u64)1 << 28) - 1) &&
++	       (block + n_block < ((u64)1 << 28) - 1) &&
++	       (n_block <= ATA_MAX_SECTORS);
+ }
+ 
+ static inline bool lba_48_ok(u64 block, u32 n_block)
+ {
+ 	/* check the ending block number */
+-	return ((block + n_block - 1) < ((u64)1 << 48)) && (n_block <= ATA_MAX_SECTORS_LBA48);
++	return (block < ((u64)1 << 48)) &&
++	       (block + n_block - 1 < ((u64)1 << 48)) &&
++	       (n_block <= ATA_MAX_SECTORS_LBA48);
+ }
+ 
+ #define sata_pmp_gscr_vendor(gscr)	((gscr)[SATA_PMP_GSCR_PROD_ID] & 0xffff)
+-- 
+2.47.3
+

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jez Ng <jez@sfcompute.com>
+Date: Wed, 28 Oct 2026 00:14:45 +0000
+Subject: [PATCH] thermal: intel: hfi: Disable HFI on shutdown and kexec
+
+HFI is enabled per package by writing the physical address of a table to
+MSR_IA32_HW_FEEDBACK_PTR and setting the enable bit in
+MSR_IA32_HW_FEEDBACK_CONFIG. From then on, hardware writes performance and
+energy efficiency updates to that table on its own.
+
+Nothing disables HFI when the kernel shuts down. After a kexec, hardware
+keeps writing to the old kernel's table, which is now ordinary free memory
+in the new kernel. The new kernel does not reprogram HFI unless a thermal
+netlink client subscribes to events, so the writes continue indefinitely.
+
+This was observed on dual-socket Sapphire Rapids systems (Xeon Platinum
+8462Y+) that boot a Debian 6.1 kernel and kexec into a 7.0 kernel. Both
+packages kept writing HFI updates (a timestamp, a changed flag and one
+row per CPU) into the old kernel's table pages. When the inode hash table
+landed on one of those pages, the new kernel oopsed in find_inode_fast().
+Disabling HFI before kexec made the writes stop.
+
+Add a syscore shutdown callback that disables HFI on every package with an
+online CPU. syscore_shutdown() runs on reboot, power off and kexec, after
+CPU hotplug is disabled and while the other CPUs are still online, so each
+package can be reached with smp_call_function_single().
+
+Do not enable HFI again once the callback has run. On kexec, user space
+keeps running on the other CPUs until machine_shutdown() stops them, and
+kernel_kexec() enables CPU hotplug again after syscore_shutdown(). A new
+thermal netlink client, or the first CPU of a package coming online, would
+otherwise enable HFI after it was disabled.
+
+Skip packages where HFI is already disabled. hfi_disable() waits up to
+2 ms for hardware to set HFI_UPDATED, which a package that is not
+running HFI may never do.
+
+Fixes: ab09b0744a99 ("thermal: intel: hfi: Enable notification interrupt")
+Cc: stable@vger.kernel.org
+Reviewed-by: Andrew James <ajames@sfcompute.com>
+Reviewed-by: John Ranzie <jranzie@sfcompute.com>
+Signed-off-by: Jez Ng <jez@sfcompute.com>
+Reviewed-by: Ricardo Neri ricardo.neri-calderon@linux.intel.com
+Tested-by: Ricardo Neri ricardo.neri-calderon@linux.intel.com
+Link: https://patch.msgid.link/20261028-hfi-kexec-v1-1-956234dcfb2b@sfcompute.com
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit 437ce3015e51c01a0275ce25440bd85e40c66a29)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/thermal/intel/intel_hfi.c | 50 +++++++++++++++++++++++++++++--
+ 1 file changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/thermal/intel/intel_hfi.c b/drivers/thermal/intel/intel_hfi.c
+index c650016d6ed14..d39e2f219e14b 100644
+--- a/drivers/thermal/intel/intel_hfi.c
++++ b/drivers/thermal/intel/intel_hfi.c
+@@ -160,6 +160,7 @@ static DEFINE_PER_CPU(struct hfi_cpu_info, hfi_cpu_info) = { .index = -1 };
+ 
+ static int max_hfi_instances;
+ static int hfi_clients_nr;
++static bool hfi_shutdown_done;
+ static struct hfi_instance *hfi_instances;
+ 
+ static struct hfi_features hfi_features;
+@@ -402,6 +403,19 @@ static void hfi_disable(void)
+ 	}
+ }
+ 
++/* Caller must hold hfi_instance_lock. */
++static bool hfi_disable_if_enabled(void)
++{
++	u64 msr_val;
++
++	rdmsrq(MSR_IA32_HW_FEEDBACK_CONFIG, msr_val);
++	if (!(msr_val & HW_FEEDBACK_CONFIG_HFI_ENABLE_BIT))
++		return false;
++
++	hfi_disable();
++	return true;
++}
++
+ /**
+  * intel_hfi_online() - Enable HFI on @cpu
+  * @cpu:	CPU in which the HFI will be enabled
+@@ -487,7 +501,8 @@ void intel_hfi_online(unsigned int cpu)
+ 	 * Enable this HFI instance if this is its first online CPU and
+ 	 * there are user-space clients of thermal events.
+ 	 */
+-	if (cpumask_weight(hfi_instance->cpus) == 1 && hfi_clients_nr > 0) {
++	if (cpumask_weight(hfi_instance->cpus) == 1 && hfi_clients_nr > 0 &&
++	    !hfi_shutdown_done) {
+ 		hfi_set_hw_table(hfi_instance);
+ 		hfi_enable();
+ 	}
+@@ -599,6 +614,11 @@ static void hfi_disable_instance(void *ptr)
+ 	hfi_disable();
+ }
+ 
++static void hfi_shutdown_instance(void *ptr)
++{
++	hfi_disable_if_enabled();
++}
++
+ static void hfi_syscore_resume(void *data)
+ {
+ 	/* This code runs only on the boot CPU. */
+@@ -618,9 +638,35 @@ static int hfi_syscore_suspend(void *data)
+ 	return 0;
+ }
+ 
++static void hfi_syscore_shutdown(void *data)
++{
++	struct hfi_instance *hfi_instance;
++	int i;
++
++	/*
++	 * Hardware keeps writing to the HFI table after a kexec, into memory
++	 * that the next kernel owns. Disable HFI in every package, and keep it
++	 * disabled: user space runs until machine_shutdown() stops the other
++	 * CPUs, and kexec enables CPU hotplug again, so a new thermal netlink
++	 * client or a CPU coming online could otherwise enable it.
++	 */
++	mutex_lock(&hfi_instance_lock);
++	hfi_shutdown_done = true;
++	for (i = 0; i < max_hfi_instances; i++) {
++		hfi_instance = &hfi_instances[i];
++		if (cpumask_empty(hfi_instance->cpus))
++			continue;
++
++		smp_call_function_single(cpumask_any(hfi_instance->cpus),
++					 hfi_shutdown_instance, hfi_instance, true);
++	}
++	mutex_unlock(&hfi_instance_lock);
++}
++
+ static const struct syscore_ops hfi_pm_ops = {
+ 	.resume = hfi_syscore_resume,
+ 	.suspend = hfi_syscore_suspend,
++	.shutdown = hfi_syscore_shutdown,
+ };
+ 
+ static struct syscore hfi_pm = {
+@@ -655,7 +701,7 @@ static int hfi_thermal_notify(struct notifier_block *nb, unsigned long state,
+ 		break;
+ 	}
+ 
+-	if (!func)
++	if (!func || hfi_shutdown_done)
+ 		goto out;
+ 
+ 	for (i = 0; i < max_hfi_instances; i++) {
+-- 
+2.47.3
+

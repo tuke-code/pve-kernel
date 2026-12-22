@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thorsten Blum <blum@kernel.org>
+Date: Wed, 11 Nov 2026 13:12:23 +0100
+Subject: [PATCH] thermal: intel: powerclamp: Return -ENOMEM on allocation
+ failure
+
+cpumask_set() returns success (0) if alloc_cpumask_var() fails. Return
+-ENOMEM instead.
+
+Fixes: ebf519710218 ("thermal: intel: powerclamp: Add two module parameters")
+Cc: stable@vger.kernel.org
+Signed-off-by: Thorsten Blum <blum@kernel.org>
+Link: https://patch.msgid.link/20261111121225.70218-3-blum@kernel.org
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit b9d700d6f727936a58df7361f439597ca1d84a5a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/thermal/intel/intel_powerclamp.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/thermal/intel/intel_powerclamp.c b/drivers/thermal/intel/intel_powerclamp.c
+index 61665f945b4c0..8954e09180891 100644
+--- a/drivers/thermal/intel/intel_powerclamp.c
++++ b/drivers/thermal/intel/intel_powerclamp.c
+@@ -164,9 +164,10 @@ static int cpumask_set(const char *arg, const struct kernel_param *kp)
+ 		goto skip_cpumask_set;
+ 	}
+ 
+-	ret = alloc_cpumask_var(&new_mask, GFP_KERNEL);
+-	if (!ret)
++	if (!alloc_cpumask_var(&new_mask, GFP_KERNEL)) {
++		ret = -ENOMEM;
+ 		goto skip_cpumask_set;
++	}
+ 
+ 	ret = bitmap_parse(arg, strlen(arg), cpumask_bits(new_mask),
+ 			   nr_cpumask_bits);
+-- 
+2.47.3
+

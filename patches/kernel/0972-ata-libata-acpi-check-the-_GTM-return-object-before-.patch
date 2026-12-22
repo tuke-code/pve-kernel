@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+Date: Wed, 4 Nov 2026 22:12:49 +0800
+Subject: [PATCH] ata: libata-acpi: check the _GTM return object before using
+ it
+
+ata_acpi_gtm() evaluates _GTM with acpi_evaluate_object() and, after
+checking the status, dereferences output.pointer without checking it.
+
+acpi_evaluate_object() can return AE_OK with a zero-length result and a
+NULL output.pointer.  A _GTM method returning a reference to a method
+local does exactly that: ACPICA clears the reference when the method
+terminates, so the caller ends up with no object.  ata_acpi_gtm() then
+dereferences the NULL pointer while probing the ATA port.
+
+ata_dev_get_GTF(), the sibling function in this file, already checks both
+output.length and output.pointer before using the result.  Add the same
+check to ata_acpi_gtm().
+
+Fixes: 64578a3de723 ("libata-acpi: implement _GTM/_STM support")
+Cc: stable@vger.kernel.org
+Signed-off-by: Shao Mingyin <shao.mingyin@zte.com.cn>
+Link: https://lore.kernel.org/r/20261104221249196PEndOlhSBLk0FozQ1xnab@zte.com.cn
+Signed-off-by: Niklas Cassel <cassel@kernel.org>
+(cherry picked from commit f0b470393273bf79cee3244a11d6e7a44b78ade5)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/ata/libata-acpi.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/ata/libata-acpi.c b/drivers/ata/libata-acpi.c
+index 4433f626246ba..07c20e0bde90d 100644
+--- a/drivers/ata/libata-acpi.c
++++ b/drivers/ata/libata-acpi.c
+@@ -376,6 +376,11 @@ int ata_acpi_gtm(struct ata_port *ap, struct ata_acpi_gtm *gtm)
+ 	}
+ 
+ 	out_obj = output.pointer;
++	if (!out_obj || !output.length) {
++		ata_port_dbg(ap, "_GTM returned no object\n");
++		goto out_free;
++	}
++
+ 	if (out_obj->type != ACPI_TYPE_BUFFER) {
+ 		ata_port_warn(ap, "_GTM returned unexpected object type 0x%x\n",
+ 			      out_obj->type);
+-- 
+2.47.3
+
