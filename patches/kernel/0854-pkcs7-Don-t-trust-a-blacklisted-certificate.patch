@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dan Carpenter <dan@pereq.eu>
+Date: Tue, 1 Dec 2026 11:22:27 +0300
+Subject: [PATCH] pkcs7: Don't trust a blacklisted certificate
+
+If you have a signed module but the signature is blacklisted then it
+shouldn't load unless you have a second valid signature.  The bug
+here is that an attacker can load the module by adding a SignerInfo
+that names a certificate which isn't in the message, with random bytes
+as the signature.
+
+The problem is that pkcs7_verify() checks for the blacklist but it
+relies on pkcs7_validate_trust() to check if the nonsense signature
+is valid.  But pkcs7_validate_trust() says that the blacklisted signature
+is in the accepted list and accepts it.
+
+Make pkcs7_validate_trust_one() reject a blacklisted SignerInfo.
+
+Fixes: 03bb79315ddc ("PKCS#7: Handle blacklisted certificates")
+Cc: stable@vger.kernel.org
+Signed-off-by: Dan Carpenter <dan@pereq.eu>
+Reviewed-by: Jarkko Sakkinen <jarkko@kernel.org>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit adc3f18122e05236d7e440bb04b6589333694687)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/asymmetric_keys/pkcs7_trust.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/crypto/asymmetric_keys/pkcs7_trust.c b/crypto/asymmetric_keys/pkcs7_trust.c
+index 9a87c34ed1733..7f8b80c8488ad 100644
+--- a/crypto/asymmetric_keys/pkcs7_trust.c
++++ b/crypto/asymmetric_keys/pkcs7_trust.c
+@@ -30,6 +30,11 @@ static int pkcs7_validate_trust_one(struct pkcs7_message *pkcs7,
+ 
+ 	kenter(",%u,", sinfo->index);
+ 
++	if (sinfo->blacklisted) {
++		kleave(" = -ENOKEY [blacklisted]");
++		return -ENOKEY;
++	}
++
+ 	if (sinfo->unsupported_crypto) {
+ 		kleave(" = -ENOPKG [cached]");
+ 		return -ENOPKG;
+-- 
+2.47.3
+

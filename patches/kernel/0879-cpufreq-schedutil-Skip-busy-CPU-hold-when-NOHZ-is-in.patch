@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Avi Weiss <thnkslprpt@gmail.com>
+Date: Sun, 8 Nov 2026 16:50:28 +0200
+Subject: [PATCH] cpufreq: schedutil: Skip busy-CPU hold when NOHZ is inactive
+
+sugov_hold_freq() uses the NOHZ idle-call counter to determine whether
+a CPU has been idle recently. When NOHZ is disabled or fails to
+activate, the counter does not advance, causing schedutil to treat
+the CPU as continuously busy and potentially prevent frequency
+reductions.
+
+Skip the busy-CPU hold when tick_nohz_is_active() is false. This
+also handles systems where NOHZ was enabled but never activated.
+
+Fixes: b7eaf1aab9f8 ("cpufreq: schedutil: Avoid reducing frequency of busy CPUs prematurely")
+Cc: stable@vger.kernel.org
+Signed-off-by: Avi Weiss <thnkslprpt@gmail.com>
+Reviewed-by: Zhan Xusheng <zhanxusheng@xiaomi.com>
+Reviewed-by: Zhongqiu Han <zhongqiu.han@oss.qualcomm.com>
+Reviewed-by: Christian Loehle <christian.loehle@arm.com>
+Reviewed-by: Vincent Guittot <vincent.guittot@linaro.org>
+Link: https://patch.msgid.link/20261108145028.2483131-2-thnkslprpt@gmail.com
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit ef43ebf3c938159d352cca112debbfba412f773d)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/sched/cpufreq_schedutil.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+index 2c2df6ac1f0d6..8154295c317b6 100644
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -395,6 +395,9 @@ static bool sugov_hold_freq(struct sugov_cpu *sg_cpu)
+ 	if (uclamp_rq_is_capped(cpu_rq(sg_cpu->cpu)))
+ 		return false;
+ 
++	if (!tick_nohz_is_active())
++		return false;
++
+ 	/*
+ 	 * Maintain the frequency if the CPU has not been idle recently, as
+ 	 * reduction is likely to be premature.
+-- 
+2.47.3
+

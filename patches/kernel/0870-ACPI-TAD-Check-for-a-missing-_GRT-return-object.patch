@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Cemin <dcemin@nvidia.com>
+Date: Tue, 8 Dec 2026 13:36:37 -0800
+Subject: [PATCH] ACPI: TAD: Check for a missing _GRT return object
+
+acpi_evaluate_object() reports success for a method that completes
+without returning anything, and leaves the output pointer NULL. Firmware
+in the field has a _GRT implementation with one error path that falls
+off the end of the method without a Return, and acpi_tad_evaluate_grt()
+dereferences the NULL object:
+
+  ACPI Warning: \_SB.RTC._GRT: Missing expected return value
+  ACPI Warning: \_SB.RTC._GRT: Expected return object of type Buffer
+  Unable to handle kernel NULL pointer dereference at virtual address 0000000000000000
+  pc : acpi_tad_evaluate_grt+0x90/0x130 [acpi_tad]
+  Call trace:
+   acpi_tad_evaluate_grt
+   acpi_tad_get_real_time
+   acpi_tad_rtc_read_time
+   rtc_read_time
+   rtc_initialize_alarm
+   __devm_rtc_register_device
+   acpi_tad_probe
+
+Since the driver registers an RTC class device and the RTC core reads the
+time at registration, this crashes at probe on every boot on such
+firmware. Treat a missing return object like any other invalid result
+and return -EIO.
+
+Fixes: 3230b2b3c1ab ("ACPI: TAD: Add low-level support for real time capability")
+Cc: stable@vger.kernel.org
+Signed-off-by: David Cemin <dcemin@nvidia.com>
+Link: https://patch.msgid.link/20261208213637.147503-1-dcemin@nvidia.com
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit 962c777474e54b85b25f276e44cbc48288d90db6)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/acpi/acpi_tad.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/acpi/acpi_tad.c b/drivers/acpi/acpi_tad.c
+index 5a38c33233e50..ad67a94bff7d5 100644
+--- a/drivers/acpi/acpi_tad.c
++++ b/drivers/acpi/acpi_tad.c
+@@ -125,7 +125,7 @@ static int acpi_tad_evaluate_grt(struct device *dev, struct acpi_tad_rt *rt)
+ 	guard(mutex)(&acpi_tad_aml_lock);
+ 
+ 	status = acpi_evaluate_object(handle, "_GRT", NULL, &output);
+-	if (ACPI_SUCCESS(status)) {
++	if (ACPI_SUCCESS(status) && output.pointer) {
+ 		union acpi_object *out_obj;
+ 
+ 		out_obj = output.pointer;
+-- 
+2.47.3
+

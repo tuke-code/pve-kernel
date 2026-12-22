@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yingjie Wang <x-professor@outlook.com>
+Date: Wed, 2 Dec 2026 12:31:59 +0000
+Subject: [PATCH] keys, dns: Limit the payload dump in dns_resolver_preparse()
+
+With the dns_resolver "debug" module parameter set,
+dns_resolver_preparse() prints the whole key payload, using datalen as
+the "%*.*s" precision.  add_key() accepts payloads of up to 1MiB - 1
+bytes, but vsnprintf() limits the precision to 32767, so a larger
+payload hits:
+
+  precision 32768 too large
+  WARNING: lib/vsprintf.c:2659 at vsnprintf+0x1019/0x12a0, CPU#0: repro/284
+
+With panic_on_warn, this panics the kernel.  Once debugging is enabled,
+any user who can call add_key() can trigger it, because the payload is
+preparsed before the key quota is checked.
+
+Commit 9c438d7a3a52 ("KEYS: DNS: limit the length of option strings")
+fixed the same warning for option strings, but the entry trace still
+dumps the full payload.
+
+A printk record is limited to 1024 bytes anyway, so print at most the
+first 128 bytes of the payload.  Its length is still printed, so the
+truncation remains visible.  The field width only padded the output
+with spaces, so drop it.
+
+This bug was found by a fuzzer.
+
+Fixes: d46d494214ca ("KEYS: DNS: Use key preparsing")
+Cc: stable+noautosel@kernel.org # needs debug mode, fuzzer
+Signed-off-by: Yingjie Wang <x-professor@outlook.com>
+Reviewed-by: Jarkko Sakkinen <jarkko@kernel.org>
+Link: https://patch.msgid.link/20261202123156.764901-1-x-professor@outlook.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+(cherry picked from commit 72b2808b4db927839a0737ade01c66329a269a99)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ net/dns_resolver/dns_key.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/dns_resolver/dns_key.c b/net/dns_resolver/dns_key.c
+index c42ddd85ff1f9..029b9981e35fd 100644
+--- a/net/dns_resolver/dns_key.c
++++ b/net/dns_resolver/dns_key.c
+@@ -133,7 +133,7 @@ dns_resolver_preparse(struct key_preparsed_payload *prep)
+ 		goto store_result;
+ 	}
+ 
+-	kenter("'%*.*s',%u", datalen, datalen, data, datalen);
++	kenter("'%.*s',%u", min(datalen, 128), data, datalen);
+ 
+ 	if (!data || data[datalen - 1] != '\0')
+ 		return -EINVAL;
+-- 
+2.47.3
+

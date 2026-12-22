@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Huth <thuth@redhat.com>
+Date: Thu, 3 Dec 2026 10:33:16 +0100
+Subject: [PATCH] crypto: fips - Add back the lost key length check to the
+ hmac(sha512) algorithm
+
+The generic code in hmac_setkey() in crypto/hmac.c rejects keys with
+less than 112 bits in FIPS-compliance mode. However, this check got
+lost when the hmac(sha384) and hmac(sha512) algorithms were implemented
+via the crypto library. Let's restore the same behavior from kernel v6.16
+and earlier by adding the key length check to the crypto/sha512.c file,
+too.
+
+Cc: stable@vger.kernel.org # 6.19+, see https://lore.kernel.org/all/20261201202148.GA501764@google.com/
+Fixes: 469acaa12502e ("crypto: sha512 - Replace sha512_generic with wrapper around SHA-512 library")
+Signed-off-by: Thomas Huth <thuth@redhat.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit fe64069001d3d11265b8186cae32efbfdb395f38)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/sha512.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crypto/sha512.c b/crypto/sha512.c
+index d320fe53913fa..4551f4bd31830 100644
+--- a/crypto/sha512.c
++++ b/crypto/sha512.c
+@@ -9,6 +9,7 @@
+  */
+ #include <crypto/internal/hash.h>
+ #include <crypto/sha2.h>
++#include <linux/fips.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ 
+@@ -193,6 +194,9 @@ static int crypto_sha512_import_core(struct shash_desc *desc, const void *in)
+ static int crypto_hmac_sha384_setkey(struct crypto_shash *tfm,
+ 				     const u8 *raw_key, unsigned int keylen)
+ {
++	if (fips_hmac_keylen_disallowed(keylen))
++		return -EINVAL;
++
+ 	hmac_sha384_preparekey(HMAC_SHA384_KEY(tfm), raw_key, keylen);
+ 	return 0;
+ }
+@@ -260,6 +264,9 @@ static int crypto_hmac_sha384_import_core(struct shash_desc *desc,
+ static int crypto_hmac_sha512_setkey(struct crypto_shash *tfm,
+ 				     const u8 *raw_key, unsigned int keylen)
+ {
++	if (fips_hmac_keylen_disallowed(keylen))
++		return -EINVAL;
++
+ 	hmac_sha512_preparekey(HMAC_SHA512_KEY(tfm), raw_key, keylen);
+ 	return 0;
+ }
+-- 
+2.47.3
+

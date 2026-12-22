@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dan Carpenter <dan@pereq.eu>
+Date: Tue, 1 Dec 2026 11:22:29 +0300
+Subject: [PATCH] pkcs7: Clear the ->verified flag before checking trust
+
+The pkcs7_validate_trust() function can be called multiple times.  In
+particular we call it with the .blacklist keyring and then again with
+the trusted keyring.  The ->verified flag should always be reset to false
+at the start so we don't re-use the value from the previous call.
+
+This doesn't affect anything after my previous fixes are applied but it's
+obviously the correct thing to do.
+
+Fixes: 56c5812623f9 ("certs: Add EFI_CERT_X509_GUID support for dbx entries")
+Cc: stable@vger.kernel.org
+Signed-off-by: Dan Carpenter <dan@pereq.eu>
+Reviewed-by: Jarkko Sakkinen <jarkko@kernel.org>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit 0dd42bb4e985ca6f5c423c1f77eb76f9dfc5a44b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/asymmetric_keys/pkcs7_trust.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crypto/asymmetric_keys/pkcs7_trust.c b/crypto/asymmetric_keys/pkcs7_trust.c
+index 7f8b80c8488ad..82ff3d2bb4acb 100644
+--- a/crypto/asymmetric_keys/pkcs7_trust.c
++++ b/crypto/asymmetric_keys/pkcs7_trust.c
+@@ -168,8 +168,10 @@ int pkcs7_validate_trust(struct pkcs7_message *pkcs7,
+ 	int cached_ret = -ENOKEY;
+ 	int ret;
+ 
+-	for (p = pkcs7->certs; p; p = p->next)
++	for (p = pkcs7->certs; p; p = p->next) {
+ 		p->seen = false;
++		p->verified = false;
++	}
+ 
+ 	for (sinfo = pkcs7->signed_infos; sinfo; sinfo = sinfo->next) {
+ 		ret = pkcs7_validate_trust_one(pkcs7, sinfo, trust_keyring);
+-- 
+2.47.3
+

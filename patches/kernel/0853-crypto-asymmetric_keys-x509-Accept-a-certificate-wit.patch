@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Laveesh Bansal <laveeshb@laveeshbansal.com>
+Date: Wed, 11 Nov 2026 23:42:45 -0800
+Subject: [PATCH] crypto: asymmetric_keys/x509 - Accept a certificate with an
+ empty subject
+
+A certificate with an empty Subject, which RFC 5280 allows, fails to
+load: add_key() returns -EBADMSG. iwd hits this with an eduroam server
+certificate.
+
+The subject is parsed with the Name rule. The ASN.1 compiler turns a
+SEQUENCE OF into a loop that runs at least once, so the first RDN is
+mandatory and an empty SEQUENCE runs out of data in the decoder.
+
+Give the subject its own rule, a SEQUENCE OF a one-member CHOICE, so the
+first RDN can be absent. Anything that is not a SET is still rejected.
+The issuer keeps the Name rule, as RFC 5280 requires it to be non-empty.
+
+Fixes: c26fd69fa009 ("X.509: Add a crypto key parser for binary (DER) X.509 certificates")
+Cc: stable@vger.kernel.org # v3.7+
+Reported-by: Maximilian Stahlberg <maximilian.stahlberg@uni-bremen.de>
+Closes: https://lore.kernel.org/r/9b05b89cf296b8a6392bbe6327228c1bc2f05c49.camel@uni-bremen.de
+Signed-off-by: Laveesh Bansal <laveeshb@laveeshbansal.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit de540915632c4f58396a1466c77b6291819c93fe)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/asymmetric_keys/x509.asn1 | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crypto/asymmetric_keys/x509.asn1 b/crypto/asymmetric_keys/x509.asn1
+index feb9573cacce0..d22f7bad97211 100644
+--- a/crypto/asymmetric_keys/x509.asn1
++++ b/crypto/asymmetric_keys/x509.asn1
+@@ -17,7 +17,7 @@ TBSCertificate ::= SEQUENCE {
+ 	signature		AlgorithmIdentifier ({ x509_note_sig_algo }),
+ 	issuer			Name ({ x509_note_issuer }),
+ 	validity		Validity,
+-	subject			Name ({ x509_note_subject }),
++	subject			SubjectName ({ x509_note_subject }),
+ 	subjectPublicKeyInfo	SubjectPublicKeyInfo,
+ 	issuerUniqueID    [ 1 ]	IMPLICIT UniqueIdentifier OPTIONAL,
+ 	subjectUniqueID   [ 2 ]	IMPLICIT UniqueIdentifier OPTIONAL,
+@@ -34,6 +34,12 @@ AlgorithmIdentifier ::= SEQUENCE {
+ 
+ Name ::= SEQUENCE OF RelativeDistinguishedName
+ 
++-- RFC 5280 4.1.2.6 allows an empty subject.  The CHOICE lets the first RDN be
++-- absent, and its COND_FAIL still rejects a member that is not a SET.
++SubjectName ::= SEQUENCE OF CHOICE {
++	rdn	RelativeDistinguishedName
++}
++
+ RelativeDistinguishedName ::= SET OF AttributeValueAssertion
+ 
+ AttributeValueAssertion ::= SEQUENCE {
+-- 
+2.47.3
+

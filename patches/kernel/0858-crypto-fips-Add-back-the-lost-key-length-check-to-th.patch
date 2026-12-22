@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Huth <thuth@redhat.com>
+Date: Thu, 3 Dec 2026 10:33:14 +0100
+Subject: [PATCH] crypto: fips - Add back the lost key length check to the
+ hmac(sha1) algorithm
+
+The generic code in hmac_setkey() in crypto/hmac.c rejects keys with
+less than 112 bits in FIPS-compliance mode. However, this check got
+lost when the hmac(sha1) algorithm was implemented via the crypto
+library. Let's restore the same behavior from kernel v6.16 and earlier
+by adding the key length check to the crypto/sha1.c file, too.
+
+Cc: stable@vger.kernel.org # 6.19+, see https://lore.kernel.org/all/20261201202148.GA501764@google.com/
+Fixes: 8bc79ab67d78e ("crypto: sha1 - Wrap library and add HMAC support")
+Signed-off-by: Thomas Huth <thuth@redhat.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit 299bd74f9cca6c63cfe1d5298fae9827ea84cf9e)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/sha1.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/crypto/sha1.c b/crypto/sha1.c
+index 4fbf61cf03709..83eb405f011f0 100644
+--- a/crypto/sha1.c
++++ b/crypto/sha1.c
+@@ -9,6 +9,7 @@
+  */
+ #include <crypto/internal/hash.h>
+ #include <crypto/sha1.h>
++#include <linux/fips.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ 
+@@ -122,6 +123,9 @@ static int crypto_sha1_import_core(struct shash_desc *desc, const void *in)
+ static int crypto_hmac_sha1_setkey(struct crypto_shash *tfm,
+ 				   const u8 *raw_key, unsigned int keylen)
+ {
++	if (fips_hmac_keylen_disallowed(keylen))
++		return -EINVAL;
++
+ 	hmac_sha1_preparekey(HMAC_SHA1_KEY(tfm), raw_key, keylen);
+ 	return 0;
+ }
+-- 
+2.47.3
+

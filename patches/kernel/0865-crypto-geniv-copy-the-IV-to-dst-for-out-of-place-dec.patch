@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sanghyun Park <z2ad0nam@gmail.com>
+Date: Thu, 10 Dec 2026 12:11:03 +0900
+Subject: [PATCH] crypto: geniv - copy the IV to dst for out-of-place
+ decryption
+
+seqiv_aead_decrypt() and echainiv_decrypt() pass the IV to the child
+AEAD as part of the associated data, so the child never writes
+dst[assoclen, assoclen + ivsize). For an out-of-place request nothing
+else writes these bytes either, although they are part of the output.
+
+Since commit a664bf3d603d ("crypto: algif_aead - Revert to operating
+out-of-place") algif_aead decrypts out of place and copies only the
+associated data to dst, and recvmsg() returns the unwritten IV slot to
+user space. When the result is received with splice(), dst is a page
+allocated by copy_splice_read() without __GFP_ZERO, so each request
+returns ivsize bytes of the page's previous contents. With
+init_on_alloc=1 these bytes are zero.
+
+Copy the IV to dst for out-of-place requests. dst only has to hold
+assoclen + cryptlen - authsize bytes, so make echainiv_decrypt() reject
+requests shorter than the IV plus the tag before the copy, as
+seqiv_aead_decrypt() already does. The child failed such requests with
+-EINVAL before.
+
+Before v7.3 any user can bind these templates through AF_ALG. Since
+then they can only be bound with crypto.af_alg_restrict=0.
+
+The problem was found, and this change and its tests were prepared,
+with the help of an AI coding assistant (Claude).
+
+Fixes: a664bf3d603d ("crypto: algif_aead - Revert to operating out-of-place")
+Cc: stable@vger.kernel.org
+Signed-off-by: Sanghyun Park <z2ad0nam@gmail.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit a38b9247ad7c917c0890e65b1acca598b76a1c58)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/echainiv.c | 9 ++++++++-
+ crypto/seqiv.c    | 7 +++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crypto/echainiv.c b/crypto/echainiv.c
+index e0a2d32099382..ab66fd7bcc71b 100644
+--- a/crypto/echainiv.c
++++ b/crypto/echainiv.c
+@@ -79,7 +79,7 @@ static int echainiv_decrypt(struct aead_request *req)
+ 	void *data;
+ 	unsigned int ivsize = crypto_aead_ivsize(geniv);
+ 
+-	if (req->cryptlen < ivsize)
++	if (req->cryptlen < ivsize + crypto_aead_authsize(geniv))
+ 		return -EINVAL;
+ 
+ 	aead_request_set_tfm(subreq, ctx->child);
+@@ -93,6 +93,13 @@ static int echainiv_decrypt(struct aead_request *req)
+ 	aead_request_set_ad(subreq, req->assoclen + ivsize);
+ 
+ 	scatterwalk_map_and_copy(req->iv, req->src, req->assoclen, ivsize, 0);
++	/*
++	 * The child treats the IV as associated data and does not write it
++	 * to dst, but it is part of our output.
++	 */
++	if (req->src != req->dst)
++		scatterwalk_map_and_copy(req->iv, req->dst, req->assoclen,
++					 ivsize, 1);
+ 
+ 	return crypto_aead_decrypt(subreq);
+ }
+diff --git a/crypto/seqiv.c b/crypto/seqiv.c
+index 678bb4145d783..9ace1c0b1d939 100644
+--- a/crypto/seqiv.c
++++ b/crypto/seqiv.c
+@@ -119,6 +119,13 @@ static int seqiv_aead_decrypt(struct aead_request *req)
+ 	aead_request_set_ad(subreq, req->assoclen + ivsize);
+ 
+ 	scatterwalk_map_and_copy(req->iv, req->src, req->assoclen, ivsize, 0);
++	/*
++	 * The child treats the IV as associated data and does not write it
++	 * to dst, but it is part of our output.
++	 */
++	if (req->src != req->dst)
++		scatterwalk_map_and_copy(req->iv, req->dst, req->assoclen,
++					 ivsize, 1);
+ 
+ 	return crypto_aead_decrypt(subreq);
+ }
+-- 
+2.47.3
+

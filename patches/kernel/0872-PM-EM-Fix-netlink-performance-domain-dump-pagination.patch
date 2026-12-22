@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shubhang Kaushik <sh@gentwo.org>
+Date: Fri, 27 Nov 2026 11:05:58 -0800
+Subject: [PATCH] PM: EM: Fix netlink performance-domain dump pagination
+
+GET_PERF_DOMAINS dumps performance domains through:
+
+  netlink_dump()
+    -> dev_energymodel_nl_get_perf_domains_dumpit()
+      -> for_each_em_perf_domain()
+        -> __em_nl_get_pd_for_dump()
+
+The dump handler rebuilds its local cursor from cb->args[0] on each
+callback. When the response skb fills, it returns -EMSGSIZE and the
+netlink core sends the nonempty skb before retrying the dump. However,
+the updated cursor is not saved in cb->args[0], so the retry restarts at
+domain zero.
+
+For example, if domains 0 and 1 fit in the first skb but domain 2 does
+not, every subsequent callback emits domains 0 and 1 again and never
+progresses beyond domain 2. The handler also advances the cursor before
+encoding the domain and finalizes its partially encoded message on
+failure.
+
+Advance the cursor only after a domain has been encoded successfully,
+cancel incomplete messages, and store the next domain index in
+cb->args[0]. Return the iterator status directly: netlink_dump() already
+continues a dump when -EMSGSIZE is returned with a nonempty skb, while a
+successful final traversal returns zero and completes the dump.
+
+Fixes: 380ff27af25e ("PM: EM: Add dump to get-perf-domains in the EM YNL spec")
+Cc: stable@vger.kernel.org
+Signed-off-by: Shubhang Kaushik <sh@gentwo.org>
+Reviewed-by: Lukasz Luba <lukasz.luba@arm.com>
+Link: https://patch.msgid.link/20261127-pm-em-dump-v3-1-c554e4376c98@gentwo.org
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit 0035d3d07b94d9289883291860e726ed683f07db)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ kernel/power/em_netlink.c | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/kernel/power/em_netlink.c b/kernel/power/em_netlink.c
+index 1f68d456a713c..077844d3a6822 100644
+--- a/kernel/power/em_netlink.c
++++ b/kernel/power/em_netlink.c
+@@ -80,19 +80,25 @@ static int __em_nl_get_pd_for_dump(struct em_perf_domain *pd, void *data)
+ 	void *hdr;
+ 	int ret;
+ 
+-	if (ctx->idx++ < ctx->start)
++	if (ctx->idx < ctx->start) {
++		ctx->idx++;
+ 		return 0;
++	}
+ 
+ 	info = genl_info_dump(ctx->cb);
+ 	hdr = genlmsg_iput(ctx->skb, info);
+-	if (!hdr) {
+-		genlmsg_cancel(ctx->skb, hdr);
++	if (!hdr)
+ 		return -EMSGSIZE;
+-	}
+ 
+ 	ret = __em_nl_get_pd(pd, ctx->skb);
++	if (ret) {
++		genlmsg_cancel(ctx->skb, hdr);
++		return ret;
++	}
++
+ 	genlmsg_end(ctx->skb, hdr);
+-	return ret;
++	ctx->idx++;
++	return 0;
+ }
+ 
+ struct em_nl_doit_ctx {
+@@ -159,6 +165,7 @@ int dev_energymodel_nl_get_perf_domains_doit(struct sk_buff *skb,
+ int dev_energymodel_nl_get_perf_domains_dumpit(struct sk_buff *skb,
+ 						struct netlink_callback *cb)
+ {
++	int ret;
+ 	struct dump_ctx ctx = {
+ 		.idx = 0,
+ 		.start = cb->args[0],
+@@ -166,7 +173,10 @@ int dev_energymodel_nl_get_perf_domains_dumpit(struct sk_buff *skb,
+ 		.cb = cb,
+ 	};
+ 
+-	return for_each_em_perf_domain(__em_nl_get_pd_for_dump, &ctx);
++	ret = for_each_em_perf_domain(__em_nl_get_pd_for_dump, &ctx);
++	cb->args[0] = ctx.idx;
++
++	return ret;
+ }
+ 
+ static int __em_nl_get_pd_table_size(const struct em_perf_domain *pd)
+-- 
+2.47.3
+

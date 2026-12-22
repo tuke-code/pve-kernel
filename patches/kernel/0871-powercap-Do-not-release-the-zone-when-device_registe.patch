@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yuqiang Sun <izaiahsun@gmail.com>
+Date: Fri, 30 Oct 2026 00:18:39 +0800
+Subject: [PATCH] powercap: Do not release the zone when device_register()
+ fails
+
+powercap_register_zone() registers a power zone that the caller
+allocated, usually embedded in a larger structure, and on most
+failures returns with the zone untouched, leaving it to the caller.
+Since commit 1b6599f741a4 ("powercap: fix possible name leak in
+powercap_register_zone()"), a failure of device_register() is handled
+with put_device() instead, and the release, powercap_release(), also
+calls the zone's ->release() callback.
+
+For DTPM that callback, dtpm_release_zone(), frees the node, either
+directly or through the node's own ->release() for the CPU and devfreq
+backends, and all three callers of dtpm_register() free it again when
+it fails: dtpm_setup_virtual(), __dtpm_cpu_setup() and
+__dtpm_devfreq_setup().
+
+With one allocation failure injected into device_register() (failslab
+restricted to dtpm_register) while rockchip_dtpm builds its hierarchy,
+KASAN reports:
+
+  BUG: KASAN: double-free in dtpm_setup_virtual+0x15c/0x19c
+  Call trace:
+   kfree
+   dtpm_setup_virtual
+   dtpm_for_each_child
+   dtpm_create_hierarchy
+  Freed by task 67:
+   kfree
+   dtpm_release_zone
+   powercap_release
+   device_release
+   kobject_put
+   put_device
+   powercap_register_zone
+   dtpm_register
+   dtpm_setup_virtual
+
+Keep the put_device(), which frees the device name and what
+powercap_register_zone() allocated, but clear the zone's ops first so
+that the release does not call ->release(): the zone is left to the
+caller, as on the other failures.
+
+Fixes: 1b6599f741a4 ("powercap: fix possible name leak in powercap_register_zone()")
+Cc: All applicable <stable@vger.kernel.org>
+Signed-off-by: Yuqiang Sun <izaiahsun@gmail.com>
+[ rjw: Trimmed changelog ]
+Link: https://patch.msgid.link/20261029161839.44379-1-izaiahsun@gmail.com
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit 3d1c2693d8091a6529cf7ed8079c4968527d58b4)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/powercap/powercap_sys.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/powercap/powercap_sys.c b/drivers/powercap/powercap_sys.c
+index 9197fa20d93fb..eacbc3c96db18 100644
+--- a/drivers/powercap/powercap_sys.c
++++ b/drivers/powercap/powercap_sys.c
+@@ -398,7 +398,7 @@ static void powercap_release(struct device *dev)
+ 		kfree(power_zone->name);
+ 		kfree(power_zone->zone_dev_attrs);
+ 		kfree(power_zone->constraints);
+-		if (power_zone->ops->release)
++		if (power_zone->ops && power_zone->ops->release)
+ 			power_zone->ops->release(power_zone);
+ 		if (allocated)
+ 			kfree(power_zone);
+@@ -555,6 +555,12 @@ struct powercap_zone *powercap_register_zone(
+ 					power_zone->id);
+ 	result = device_register(&power_zone->dev);
+ 	if (result) {
++		/*
++		 * As on the other failures, the zone is left to the caller:
++		 * the release frees what was allocated here, but must not call
++		 * ->release(), which may free the zone.
++		 */
++		power_zone->ops = NULL;
+ 		put_device(&power_zone->dev);
+ 		mutex_unlock(&control_type->lock);
+ 
+-- 
+2.47.3
+

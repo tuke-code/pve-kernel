@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antonio Quartulli <antonio@mandelbit.com>
+Date: Fri, 4 Dec 2026 23:37:32 +0100
+Subject: [PATCH] crypto: pcrypt - Make sure the instance can be found by the
+ requested name
+
+A pcrypt instance keeps the cra_name of the algorithm it wraps and
+derives its driver name from the inner driver name. When pcrypt is
+requested with a generic inner name, neither name matches the request,
+so the new instance cannot be found and the lookup is retried. The next
+instance then wraps the previous one, now the highest-priority match,
+until the driver name overflows.
+
+Refuse to create an instance that cannot be found under the requested
+name, i.e. require the inner algorithm to be named by its driver name.
+
+Fixes: 5068c7a883d1 ("crypto: pcrypt - Add pcrypt crypto parallelization wrapper")
+Cc: stable@vger.kernel.org
+Suggested-by: Herbert Xu <herbert@gondor.apana.org.au>
+Signed-off-by: Antonio Quartulli <antonio@mandelbit.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit 114f8802db2f2a0eef93a3aa35a3994430efbcd6)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/pcrypt.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/crypto/pcrypt.c b/crypto/pcrypt.c
+index 9f372442981e6..292466f920631 100644
+--- a/crypto/pcrypt.c
++++ b/crypto/pcrypt.c
+@@ -226,8 +226,16 @@ static void pcrypt_free(struct aead_instance *inst)
+ }
+ 
+ static int pcrypt_init_instance(struct crypto_instance *inst,
+-				struct crypto_alg *alg)
++				struct crypto_alg *alg, const char *name)
+ {
++	/*
++	 * The instance keeps the cra_name of the inner algorithm, so it can
++	 * only be found under the requested name through its driver name.
++	 * That requires the inner algorithm to be named by its driver name.
++	 */
++	if (strcmp(alg->cra_driver_name, name))
++		return -EINVAL;
++
+ 	if (snprintf(inst->alg.cra_driver_name, CRYPTO_MAX_ALG_NAME,
+ 		     "pcrypt(%s)", alg->cra_driver_name) >= CRYPTO_MAX_ALG_NAME)
+ 		return -ENAMETOOLONG;
+@@ -248,6 +256,7 @@ static int pcrypt_create_aead(struct crypto_template *tmpl, struct rtattr **tb,
+ 	struct aead_instance *inst;
+ 	struct aead_alg *alg;
+ 	u32 mask = crypto_algt_inherited_mask(algt);
++	const char *name;
+ 	int err;
+ 
+ 	inst = kzalloc(sizeof(*inst) + sizeof(*ctx), GFP_KERNEL);
+@@ -265,13 +274,15 @@ static int pcrypt_create_aead(struct crypto_template *tmpl, struct rtattr **tb,
+ 	if (!ctx->psdec)
+ 		goto err_free_inst;
+ 
++	name = crypto_attr_alg_name(tb[1]);
+ 	err = crypto_grab_aead(&ctx->spawn, aead_crypto_instance(inst),
+-			       crypto_attr_alg_name(tb[1]), 0, mask);
++			       name, 0, mask);
+ 	if (err)
+ 		goto err_free_inst;
+ 
+ 	alg = crypto_spawn_aead_alg(&ctx->spawn);
+-	err = pcrypt_init_instance(aead_crypto_instance(inst), &alg->base);
++	err = pcrypt_init_instance(aead_crypto_instance(inst), &alg->base,
++				   name);
+ 	if (err)
+ 		goto err_free_inst;
+ 
+-- 
+2.47.3
+

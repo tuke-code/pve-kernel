@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Xu Rao <raoxu@uniontech.com>
+Date: Thu, 12 Nov 2026 17:19:35 +0800
+Subject: [PATCH] ACPI: property: Do not free embedded subnode packages
+
+The _DSD data-subnode parser accepts both named-object paths and packages
+embedded in an enclosing evaluation result. For a named-object path,
+acpi_nondev_subnode_ok() evaluates the object into a separate buffer and
+passes its handle to acpi_nondev_subnode_extract(). For an embedded
+package, acpi_add_nondev_subnodes() passes an interior pointer into the
+enclosing result and a NULL handle instead.
+
+acpi_destroy_nondev_subnodes() unconditionally frees dn->data.pointer
+in both cases. Unloading an SSDT with embedded data subnodes therefore
+attempts to free an interior address, as reported by KASAN. Subnodes
+created exclusively from named-object paths do not have this problem.
+
+Only free a subnode's result buffer when dn->handle is non-NULL. Embedded
+packages are owned by the enclosing evaluation result, which is freed
+after its child nodes have been destroyed. Keep the property-container
+and data-node cleanup for both kinds of subnode.
+
+Fixes: 99db5ff7fe0b ("ACPI / property: Hierarchical properties support update")
+Reported-by: Shuangpeng Bai <shuangpeng.kernel@gmail.com>
+Link: https://lists.openwall.net/linux-kernel/2026/06/05/10
+Cc: stable@vger.kernel.org
+Signed-off-by: Xu Rao <raoxu@uniontech.com>
+Link: https://patch.msgid.link/1D6D9530A62ECE64+20261112091935.1394634-1-raoxu@uniontech.com
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+(cherry picked from commit d06ea068029c9b9480ed6b1eae02c942e6869aaf)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/acpi/property.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/acpi/property.c b/drivers/acpi/property.c
+index fb6b214f23353..95f96cce0f324 100644
+--- a/drivers/acpi/property.c
++++ b/drivers/acpi/property.c
+@@ -664,7 +664,8 @@ static void acpi_destroy_nondev_subnodes(struct list_head *list)
+ 		acpi_destroy_nondev_subnodes(&dn->data.subnodes);
+ 		wait_for_completion(&dn->kobj_done);
+ 		list_del(&dn->sibling);
+-		ACPI_FREE((void *)dn->data.pointer);
++		if (dn->handle)
++			ACPI_FREE((void *)dn->data.pointer);
+ 		acpi_free_device_properties(&dn->data.properties);
+ 		kfree(dn);
+ 	}
+-- 
+2.47.3
+

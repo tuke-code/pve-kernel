@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fang Xieyan <fangxy@xiaopeng.com>
+Date: Fri, 4 Dec 2026 16:18:33 +0800
+Subject: [PATCH] crypto: scomp - Bound the single-page source scratch buffer
+
+When a non-virtual source scatterlist cannot be mapped directly,
+scomp_acomp_comp_decomp() copies it into a per-CPU scratch buffer that
+is exactly one page (alloc_pages_node(..., 0)) yet passes slen straight
+to memcpy_from_sglist() without checking that size, so a multi-entry
+source totalling more than a page overruns the scratch and corrupts
+adjacent kernel memory.
+
+Restore the source limit dropped when the scratch was shrunk to a
+single page: at the top of the function, reject a non-virtual source
+longer than a page with -ENOSYS, mirroring the destination side.
+
+Link: https://lore.kernel.org/all/20261128145056.78807-1-fangxy@xiaopeng.com/
+Fixes: 2d3553ecb4e3 ("crypto: scomp - Remove support for some non-trivial SG lists")
+Cc: stable@vger.kernel.org
+Suggested-by: Herbert Xu <herbert@gondor.apana.org.au>
+Signed-off-by: Fang Xieyan <fangxy@xiaopeng.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit 43198a99615032a020306cd51ac7f7cd5ca94db9)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/scompress.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/crypto/scompress.c b/crypto/scompress.c
+index 253655ece83fd..63f01f08a08c1 100644
+--- a/crypto/scompress.c
++++ b/crypto/scompress.c
+@@ -188,6 +188,9 @@ static int scomp_acomp_comp_decomp(struct acomp_req *req, int dir)
+ 	if (!req->dst || !dlen)
+ 		return -EINVAL;
+ 
++	if (!src_isvirt && slen > PAGE_SIZE)
++		return -ENOSYS;
++
+ 	if (dst_isvirt)
+ 		dst = req->dvirt;
+ 	else {
+-- 
+2.47.3
+

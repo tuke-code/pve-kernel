@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Huth <thuth@redhat.com>
+Date: Thu, 3 Dec 2026 10:33:13 +0100
+Subject: [PATCH] crypto: fips - Add a wrapper function for checking the HMAC
+ key length
+
+We are going to need this check in multiple locations. To avoid having
+to update each location separately if the FIPS requirements change,
+introduce a common helper function first..
+
+Cc: stable@vger.kernel.org # 6.19+, prerequisite for the following patches
+Signed-off-by: Thomas Huth <thuth@redhat.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit 62750bbbb348ae4390bd75f2ba80c339a05ef347)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ crypto/hmac.c        | 4 ++--
+ include/linux/fips.h | 7 +++++++
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/crypto/hmac.c b/crypto/hmac.c
+index 148af460ae974..0cb711aeae378 100644
+--- a/crypto/hmac.c
++++ b/crypto/hmac.c
+@@ -45,7 +45,7 @@ static int hmac_setkey(struct crypto_shash *parent,
+ 	SHASH_DESC_ON_STACK(shash, hash);
+ 	int err, i;
+ 
+-	if (fips_enabled && (keylen < 112 / 8))
++	if (fips_hmac_keylen_disallowed(keylen))
+ 		return -EINVAL;
+ 
+ 	shash->tfm = hash;
+@@ -261,7 +261,7 @@ static int hmac_setkey_ahash(struct crypto_ahash *parent,
+ 	u8 *ipad = &tctx->pads[0];
+ 	int err, i;
+ 
+-	if (fips_enabled && (keylen < 112 / 8))
++	if (fips_hmac_keylen_disallowed(keylen))
+ 		return -EINVAL;
+ 
+ 	ahash_request_set_callback(req, 0, NULL, NULL);
+diff --git a/include/linux/fips.h b/include/linux/fips.h
+index c6961e932fef3..17e7ae747c485 100644
+--- a/include/linux/fips.h
++++ b/include/linux/fips.h
+@@ -2,6 +2,8 @@
+ #ifndef _FIPS_H
+ #define _FIPS_H
+ 
++#include <linux/types.h>
++
+ #ifdef CONFIG_CRYPTO_FIPS
+ extern int fips_enabled;
+ extern struct atomic_notifier_head fips_fail_notif_chain;
+@@ -15,4 +17,9 @@ static inline void fips_fail_notify(void) {}
+ 
+ #endif
+ 
++static inline bool fips_hmac_keylen_disallowed(unsigned int keylen)
++{
++	return fips_enabled && keylen < 112 / 8;
++}
++
+ #endif
+-- 
+2.47.3
+
