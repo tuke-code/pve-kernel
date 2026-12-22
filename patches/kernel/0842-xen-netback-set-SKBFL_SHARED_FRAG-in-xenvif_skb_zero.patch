@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zizhen Liu <pointerliu@126.com>
+Date: Fri, 11 Dec 2026 23:56:52 +0800
+Subject: [PATCH] xen-netback: set SKBFL_SHARED_FRAG in
+ xenvif_skb_zerocopy_prepare()
+
+xenvif_skb_zerocopy_prepare() currently sets only SKBFL_ZEROCOPY_ENABLE
+in skb_shinfo(skb)->flags, omitting SKBFL_SHARED_FRAG (unlike every
+other zerocopy producer in the kernel which sets SKBFL_ZEROCOPY_FRAG).
+
+Netback TX fragments are grant-mapped DomU pages that remain writable by
+the guest while in flight in Dom0. Because skb_has_shared_frag(skb)
+returns false, software checksum paths such as skb_checksum_help() and
+skb_crc32c_csum_help() skip linearizing the skb before computing the L4
+checksum over guest-mutable pages, allowing concurrent guest mutations
+to produce frames with mismatched checksums on egress.
+
+Set SKBFL_ZEROCOPY_FRAG (SKBFL_ZEROCOPY_ENABLE | SKBFL_SHARED_FRAG) so
+software checksum helpers linearize the skb first, while hardware
+checksum offload and skb_orphan_frags_rx() behavior remain unchanged.
+
+Discovered by an LLM-driven Linux kernel vulnerability discovery tool
+developed for academic research, and verified on v7.3-rc7
+(8,839/10,000 checksum mismatches under concurrent DomU mutation before
+the fix vs 0/10,000 after).
+
+Fixes: 06b4feb37e64 ("net: group skb_shinfo zerocopy related bits together.")
+Cc: stable@vger.kernel.org
+Signed-off-by: Zizhen Liu <pointerliu@126.com>
+Link: https://patch.msgid.link/20261211155652.4156412-1-pointerliu@126.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit f9586e5537ad77b981cc3d4647fe3de68c49c69c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/net/xen-netback/interface.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/xen-netback/interface.c b/drivers/net/xen-netback/interface.c
+index a25c8ea72290f..9a930fa66d54c 100644
+--- a/drivers/net/xen-netback/interface.c
++++ b/drivers/net/xen-netback/interface.c
+@@ -44,7 +44,7 @@
+ /* Number of bytes allowed on the internal guest Rx queue. */
+ #define XENVIF_RX_QUEUE_BYTES (XEN_NETIF_RX_RING_SIZE/2 * PAGE_SIZE)
+ 
+-/* This function is used to set SKBFL_ZEROCOPY_ENABLE as well as
++/* This function is used to set SKBFL_ZEROCOPY_FRAG as well as
+  * increasing the inflight counter. We need to increase the inflight
+  * counter because core driver calls into xenvif_zerocopy_callback
+  * which calls xenvif_skb_zerocopy_complete.
+@@ -52,7 +52,7 @@
+ void xenvif_skb_zerocopy_prepare(struct xenvif_queue *queue,
+ 				 struct sk_buff *skb)
+ {
+-	skb_shinfo(skb)->flags |= SKBFL_ZEROCOPY_ENABLE;
++	skb_shinfo(skb)->flags |= SKBFL_ZEROCOPY_FRAG;
+ 	atomic_inc(&queue->inflight_packets);
+ }
+ 
+-- 
+2.47.3
+

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qican Ma <goonsomeway@gmail.com>
+Date: Tue, 24 Nov 2026 15:54:08 +0800
+Subject: [PATCH] vfio/virtio: read migration buffers and f_pos under
+ migf->lock
+
+virtiovf_resume_write() reads migf->buf and migf->buf_header and checks
+filp->f_pos against vhca_buf->start_pos before taking state_mutex and
+migf->lock. Because virtiovf_pci_resume_device_data() opens the file via
+stream_open(), FMODE_ATOMIC_POS is cleared and concurrent writes through
+duplicated file descriptors are not serialized by f_pos_lock. A racing
+writer in VIRTIOVF_LOAD_STATE_PREP_HEADER_DATA can free and reallocate
+migf->buf_header under migf->lock while another writer still holds the
+stale pointer captured before the lock.
+
+Move the buffer pointer reads and start_pos check under migf->lock after
+checking VIRTIOVF_MIGF_STATE_ERROR.
+
+Found with an LLM-assisted code review tool and verified by inspection on
+v7.4-rc4 (b6a9fa34ce4). Build-tested only due to lack of virtio VF
+live-migration hardware.
+
+Fixes: 0bbc82e4ec79 ("vfio/virtio: Add support for the basic live migration functionality")
+Cc: stable@vger.kernel.org
+Signed-off-by: Qican Ma <goonsomeway@gmail.com>
+Reviewed-by: Yishai Hadas <yishaih@nvidia.com>
+Link: https://lore.kernel.org/r/179550684893.38679.618538654837589800@gmail.com
+Signed-off-by: Alex Williamson <alex@shazbot.org>
+(cherry picked from commit 828d4875e19de1e799f5b4a2dec904c5664b83a0)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/vfio/pci/virtio/migrate.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/vfio/pci/virtio/migrate.c b/drivers/vfio/pci/virtio/migrate.c
+index 15fcd936528b7..7f004ee66c77e 100644
+--- a/drivers/vfio/pci/virtio/migrate.c
++++ b/drivers/vfio/pci/virtio/migrate.c
+@@ -940,8 +940,8 @@ static ssize_t virtiovf_resume_write(struct file *filp, const char __user *buf,
+ 				     size_t len, loff_t *pos)
+ {
+ 	struct virtiovf_migration_file *migf = filp->private_data;
+-	struct virtiovf_data_buffer *vhca_buf = migf->buf;
+-	struct virtiovf_data_buffer *vhca_buf_header = migf->buf_header;
++	struct virtiovf_data_buffer *vhca_buf;
++	struct virtiovf_data_buffer *vhca_buf_header;
+ 	unsigned int orig_length;
+ 	bool has_work = false;
+ 	ssize_t done = 0;
+@@ -951,8 +951,6 @@ static ssize_t virtiovf_resume_write(struct file *filp, const char __user *buf,
+ 		return -ESPIPE;
+ 
+ 	pos = &filp->f_pos;
+-	if (*pos < vhca_buf->start_pos)
+-		return -EINVAL;
+ 
+ 	mutex_lock(&migf->virtvdev->state_mutex);
+ 	mutex_lock(&migf->lock);
+@@ -961,6 +959,13 @@ static ssize_t virtiovf_resume_write(struct file *filp, const char __user *buf,
+ 		goto out_unlock;
+ 	}
+ 
++	vhca_buf = migf->buf;
++	vhca_buf_header = migf->buf_header;
++	if (*pos < vhca_buf->start_pos) {
++		done = -EINVAL;
++		goto out_unlock;
++	}
++
+ 	while (len || has_work) {
+ 		has_work = false;
+ 		switch (migf->load_state) {
+-- 
+2.47.3
+

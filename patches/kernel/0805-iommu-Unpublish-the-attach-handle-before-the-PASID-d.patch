@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nicolin Chen <nicolinc@nvidia.com>
+Date: Tue, 3 Nov 2026 10:07:01 -0800
+Subject: [PATCH] iommu: Unpublish the attach handle before the PASID detach
+ callback
+
+iommu_detach_device_pasid() erases the group->pasid_array entry only once
+__iommu_remove_group_pasid() has returned, so the detaching handle stays
+visible to iommu_attach_handle_get() for the whole of that callback, and
+the caller frees it as soon as the detach returns.
+
+Erase the entry ahead of the callback, for the same reason the group path
+does: a fault raised in the meantime must not resolve to a domain that is
+on its way out.
+
+Fixes: 16603704559c ("iommu: Add attach/detach_dev_pasid iommu interfaces")
+Cc: stable@vger.kernel.org
+Reviewed-by: Kevin Tian <kevin.tian@intel.com>
+Reviewed-by: Yi Liu <yi.l.liu@intel.com>
+Reviewed-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Nicolin Chen <nicolinc@nvidia.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 01da1b0f4ad64719b39d736788378fcbb0ee5e06)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/iommu.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index f2c09f4d91600..eb69a3bd1c7f4 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -3819,8 +3819,12 @@ void iommu_detach_device_pasid(struct iommu_domain *domain, struct device *dev,
+ 	struct iommu_group *group = dev->iommu_group;
+ 
+ 	mutex_lock(&group->mutex);
+-	__iommu_remove_group_pasid(group, pasid, domain);
++	/*
++	 * Unpublish the handle first, so it would not resolve to the detaching
++	 * domain once the driver is detaching it.
++	 */
+ 	xa_erase(&group->pasid_array, pasid);
++	__iommu_remove_group_pasid(group, pasid, domain);
+ 	mutex_unlock(&group->mutex);
+ }
+ EXPORT_SYMBOL_GPL(iommu_detach_device_pasid);
+-- 
+2.47.3
+

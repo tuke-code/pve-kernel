@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Santosh Shukla <santosh.shukla@amd.com>
+Date: Fri, 4 Dec 2026 09:56:27 +0000
+Subject: [PATCH] iommu/amd: Restore an SVA PASID after PCI reset
+
+pci_dev_reset_iommu_done() re-attaches every PASID with old set to the
+group's blocking domain. iommu_sva_set_dev_pasid() rejects any old
+domain, so the core warns and the PASID stays unprogrammed until the
+device is unbound.
+
+prepare() has already cleared the GCR3 entry and dropped the SVA
+tracking record. A blocking old domain is therefore a fresh attach.
+Replacing one attached domain with another still returns -EOPNOTSUPP.
+
+Fixes: c279e83953d9 ("iommu: Introduce pci_dev_reset_iommu_prepare/done()")
+Signed-off-by: Santosh Shukla <santosh.shukla@amd.com>
+Cc: stable@vger.kernel.org
+[Updated description - Vasant]
+Signed-off-by: Vasant Hegde <vasant.hegde@amd.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 089b7661e182248f1167bb63b7321da63ad8f440)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/amd/pasid.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/amd/pasid.c b/drivers/iommu/amd/pasid.c
+index 67eace9809f16..998e3a6a9f026 100644
+--- a/drivers/iommu/amd/pasid.c
++++ b/drivers/iommu/amd/pasid.c
+@@ -109,7 +109,12 @@ int iommu_sva_set_dev_pasid(struct iommu_domain *domain,
+ 	unsigned long flags;
+ 	int ret = -EINVAL;
+ 
+-	if (old)
++	/*
++	 * pci_dev_reset_iommu_done() passes the blocking domain. prepare()
++	 * has already cleared this PASID, so program it again. Replacing
++	 * one attached domain with another is not supported.
++	 */
++	if (old && old->type != IOMMU_DOMAIN_BLOCKED)
+ 		return -EOPNOTSUPP;
+ 
+ 	/* PASID zero is used for requests from the I/O device without PASID */
+-- 
+2.47.3
+

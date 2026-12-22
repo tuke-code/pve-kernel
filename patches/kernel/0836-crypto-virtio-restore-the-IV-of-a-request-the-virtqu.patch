@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jean-Michel Hautbois <jmhautbois@baylibre.com>
+Date: Wed, 9 Dec 2026 17:34:00 +0100
+Subject: [PATCH] crypto: virtio - restore the IV of a request the virtqueue
+ refused
+
+__virtio_crypto_skcipher_do_req() replaces req->iv with the output IV of
+a decryption, its last ciphertext block, before queueing the request.
+When the virtqueue is full, crypto_engine retries the request (-ENOSPC),
+and the retry decrypts the first block with that wrong IV.
+
+Restore the input IV when the request is not queued. Updating req->iv
+only once queued would race with the device on an in-place request.
+
+With a virtio-crypto device throttled by QEMU, 4432 to 6522 of 8192
+concurrent cbc(aes) decryptions came out wrong, none with this patch.
+
+Fixes: 4e0d352af04c ("virtio-crypto: enable retry for virtio-crypto-dev")
+Cc: stable@vger.kernel.org
+Signed-off-by: Jean-Michel Hautbois <jmhautbois@baylibre.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit 0743558106ba5fddf8c8475fdf19524ee66c8251)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/crypto/virtio/virtio_crypto_skcipher_algs.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/crypto/virtio/virtio_crypto_skcipher_algs.c b/drivers/crypto/virtio/virtio_crypto_skcipher_algs.c
+index e82fc16cab254..fab5cb4c9e602 100644
+--- a/drivers/crypto/virtio/virtio_crypto_skcipher_algs.c
++++ b/drivers/crypto/virtio/virtio_crypto_skcipher_algs.c
+@@ -454,6 +454,8 @@ __virtio_crypto_skcipher_do_req(struct virtio_crypto_sym_request *vc_sym_req,
+ 	return 0;
+ 
+ free_iv:
++	/* Not queued: undo the req->iv update above, the engine may retry */
++	memcpy(req->iv, iv, ivsize);
+ 	kfree_sensitive(iv);
+ free:
+ 	kfree_sensitive(req_data);
+-- 
+2.47.3
+

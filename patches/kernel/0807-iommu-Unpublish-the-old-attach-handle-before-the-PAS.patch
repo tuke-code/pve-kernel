@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nicolin Chen <nicolinc@nvidia.com>
+Date: Tue, 3 Nov 2026 10:07:03 -0800
+Subject: [PATCH] iommu: Unpublish the old attach handle before the PASID
+ replace callback
+
+Similar to iommu_replace_group_handle(), iommu_replace_device_pasid() has
+the same inert reserve as the group path and the UAF window:
+
+  core, holding group->mutex          fault path, no group->mutex
+  ==========================          ===========================
+
+  xa_cmpxchg()                    ,-- old handle stays published
+    no-op, the slot is occupied   |
+  __iommu_set_group_pasid()       |
+    driver attach/detach ops      |
+        iopf_queue_flush_dev()    |
+                                  |   iommu_attach_handle_get()
+                                  |     reads old_handle
+  xa_store(new entry)             `-- window closes
+  mutex_unlock()
+  kfree(old_handle)  [caller]
+                                  UAF: old_handle->domain->iopf_handler()
+
+Store XA_ZERO_ENTRY outright, just as the group path now does.
+
+Fixes: 8a9e1e773f60 ("iommu: Introduce a replace API for device pasid")
+Cc: stable@vger.kernel.org
+Reviewed-by: Kevin Tian <kevin.tian@intel.com>
+Reviewed-by: Yi Liu <yi.l.liu@intel.com>
+Reviewed-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Nicolin Chen <nicolinc@nvidia.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit c39016da4b978e3f7c04a43d2fe28acb454e8a34)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/iommu.c | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index e9794e1b9fbdb..22baf549973e8 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -3752,8 +3752,13 @@ int iommu_replace_device_pasid(struct iommu_domain *domain,
+ 	}
+ 
+ 	entry = iommu_make_pasid_array_entry(domain, handle);
+-	curr = xa_cmpxchg(&group->pasid_array, pasid, NULL,
+-			  XA_ZERO_ENTRY, GFP_KERNEL);
++	/*
++	 * iommu_attach_handle_get() runs without the group mutex, so unpublish
++	 * the old handle before the driver callback: a fault must not resolve
++	 * to either domain while the switch is in progress. This reserves the
++	 * slot too, so the store below cannot fail.
++	 */
++	curr = xa_store(&group->pasid_array, pasid, XA_ZERO_ENTRY, GFP_KERNEL);
+ 	if (xa_is_err(curr)) {
+ 		ret = xa_err(curr);
+ 		goto out_unlock;
+@@ -3777,7 +3782,7 @@ int iommu_replace_device_pasid(struct iommu_domain *domain,
+ 	if (curr == entry) {
+ 		WARN_ON(1);
+ 		ret = -EINVAL;
+-		goto out_unlock;
++		goto out_store;
+ 	}
+ 
+ 	curr_domain = pasid_array_entry_to_domain(curr);
+@@ -3787,16 +3792,16 @@ int iommu_replace_device_pasid(struct iommu_domain *domain,
+ 		ret = __iommu_set_group_pasid(domain, group,
+ 					      pasid, curr_domain);
+ 		if (ret)
+-			goto out_unlock;
++			entry = curr; /* restore the old handle */
+ 	}
+ 
++out_store:
+ 	/*
+-	 * The above xa_cmpxchg() reserved the memory, and the
+-	 * group->mutex is held, this cannot fail.
++	 * The xa_store() above reserved the memory, and the group->mutex
++	 * is held, this cannot fail.
+ 	 */
+ 	WARN_ON(xa_is_err(xa_store(&group->pasid_array,
+ 				   pasid, entry, GFP_KERNEL)));
+-
+ out_unlock:
+ 	mutex_unlock(&group->mutex);
+ 	return ret;
+-- 
+2.47.3
+

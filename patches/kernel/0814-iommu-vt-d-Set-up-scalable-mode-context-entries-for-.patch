@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ahmed Abdelfattah <me@ahmedabdelfattah.dev>
+Date: Mon, 7 Dec 2026 14:34:13 +0800
+Subject: [PATCH] iommu/vt-d: Set up scalable mode context entries for DMA
+ aliases
+
+In scalable mode, devices behind a PCIe-to-PCI bridge can't do DMA at
+all. Their requests carry the bridge's alias requester ID, and the
+context entry for that ID is never written, so every request faults:
+
+  DMAR: [DMA Read NO_PASID] Request device [0000:02:00.0]
+    fault addr 0xfffff000 [fault reason 0x02]
+    Present bit in context entry is clear
+
+pci_pasid_table_setup() and pci_pasid_table_teardown() only act when
+they are called for the device itself. pci_for_each_dma_alias() reports
+an alias that comes from an upstream bridge with the bridge as @pdev,
+so these aliases are skipped. An identity domain doesn't help either,
+as the device still needs the context entry.
+
+Legacy mode is fine, because domain_context_mapping_cb() and
+domain_context_clear_one_cb() have no such check, and the same check
+was already removed from the pass-through path in commit 64f792981e35
+("iommu/vt-d: Remove device comparison in context_setup_pass_through_cb").
+
+Drop it from both callbacks, so the alias context entry points to the
+device's PASID table and is cleared again when the device is released.
+
+Fixes: 301f1a80487f ("iommu/vt-d: Setup scalable mode context entry in probe path")
+Fixes: 81e921fd3216 ("iommu/vt-d: Fix NULL domain on device release")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ahmed Abdelfattah <me@ahmedabdelfattah.dev>
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 1847e63bcfbb91e073ba92f6ca332d1af4374171)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/pasid.c | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/drivers/iommu/intel/pasid.c b/drivers/iommu/intel/pasid.c
+index 8cf631f29481c..3987ed4bbe08f 100644
+--- a/drivers/iommu/intel/pasid.c
++++ b/drivers/iommu/intel/pasid.c
+@@ -760,8 +760,7 @@ static int pci_pasid_table_teardown(struct pci_dev *pdev, u16 alias, void *data)
+ {
+ 	struct device *dev = data;
+ 
+-	if (dev == &pdev->dev)
+-		device_pasid_table_teardown(dev, PCI_BUS_NUM(alias), alias & 0xff);
++	device_pasid_table_teardown(dev, PCI_BUS_NUM(alias), alias & 0xff);
+ 
+ 	return 0;
+ }
+@@ -897,9 +896,6 @@ static int pci_pasid_table_setup(struct pci_dev *pdev, u16 alias, void *data)
+ {
+ 	struct device *dev = data;
+ 
+-	if (dev != &pdev->dev)
+-		return 0;
+-
+ 	return device_pasid_table_setup(dev, PCI_BUS_NUM(alias), alias & 0xff);
+ }
+ 
+-- 
+2.47.3
+

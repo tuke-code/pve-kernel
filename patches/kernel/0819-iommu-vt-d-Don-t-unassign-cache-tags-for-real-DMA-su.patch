@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Laurence Oberman <loberman@redhat.com>
+Date: Wed, 16 Dec 2026 15:55:23 +0800
+Subject: [PATCH] iommu/vt-d: Don't unassign cache tags for real DMA subdevices
+
+Devices behind Intel VMD are real DMA subdevices: their DMA carries the
+requester ID of the VMD endpoint, so they share the VMD endpoint's
+context entry and domain ID. dmar_domain_attach_device() returns early
+for them, before context and PASID setup. Since commit 041be2717b19
+("iommu/vt-d: Fix missed device TLB cache tag") moved
+cache_tag_assign_domain() after ATS enabling, the assignment also sits
+after that early return, so a subdevice never holds a cache tag
+reference of its own.
+
+device_block_translation() however calls cache_tag_unassign_domain()
+for every device, subdevices included. IOTLB cache tags are matched on
+domain ID, IOMMU and PASID only, not on the device. When a VMD subdevice
+is detached, for example on hot-remove where the blocking release domain
+is attached, the unassign matches the IOTLB tag taken by the VMD endpoint
+and drops its only reference. The tag is freed, and from then on
+cache_tag_flush_range() finds no tag for the domain: no IOTLB or
+paging-structure cache invalidation is issued for any unmap in the
+domain shared by every device behind the VMD. Re-adding the device does
+not restore the tag, since attach again returns before assigning one.
+
+The devices behind the VMD then DMA through stale translations. Reads
+silently return wrong data, and DMA writes land in pages that have been
+unmapped and reused, corrupting host memory. When a stale
+paging-structure entry is hit instead, the result is a remapping fault
+and a failed controller probe:
+
+  DMAR: [DMA Read NO_PASID] Request device [20:05.5] fault addr 0xee7a6000
+        [fault reason 0x06] PTE Read access is not set
+  nvme nvme1: I/O tag 28 (001c) QID 0 timeout, disable controller
+  nvme nvme1: Identify Controller failed (-4)
+
+iommu.strict=1 does not help, as there is no tag left to flush.
+iommu=pt avoids the problem.
+
+Reproduced on an HP Z6 G4 (Xeon Gold 6154, VT-d legacy mode) with four
+NVMe drives behind VMD 0000:20:05.5, using a software remove and rescan
+of one drive. After a single cycle, reads from all four drives returned
+wrong data, including the three that were never removed. With the
+intel_iommu tracepoints enabled, the remove shows:
+
+  cache_tag_unassign: dmar1/dmar1 type iotlb did 2 pasid 0 ref 1
+
+with no cache_tag_assign at rescan, and cache_tag_flush_range events for
+did 2 drop from 20005 before the unassign to 0 after it.
+
+Skip the unassign for real DMA subdevices, mirroring the attach path.
+With this change the same test passes repeated remove/rescan cycles on
+all four drives, no cache_tag_unassign is traced, and flushes for the
+shared domain continue (44136 over three cycles).
+
+An LLM was used to assist with troubleshooting and patch validation.
+
+Fixes: 041be2717b19 ("iommu/vt-d: Fix missed device TLB cache tag")
+Cc: stable@vger.kernel.org # v6.10+
+Signed-off-by: Laurence Oberman <loberman@redhat.com>
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 7ecd4b502bb17bf88b6a0584974bf10c81644902)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/iommu.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/intel/iommu.c b/drivers/iommu/intel/iommu.c
+index b74ca53c7a99c..a789a2b59f0d6 100644
+--- a/drivers/iommu/intel/iommu.c
++++ b/drivers/iommu/intel/iommu.c
+@@ -2904,7 +2904,12 @@ void device_block_translation(struct device *dev)
+ 	if (!info->domain_attached)
+ 		return;
+ 
+-	if (info->domain)
++	/*
++	 * Real DMA subdevices take no cache tag of their own on attach (see
++	 * dmar_domain_attach_device()). Unassigning one here would drop the
++	 * real DMA device's IOTLB tag, which the subdevices share.
++	 */
++	if (info->domain && !dev_is_real_dma_subdevice(dev))
+ 		cache_tag_unassign_domain(info->domain, dev, IOMMU_NO_PASID);
+ 
+ 	if (!dev_is_real_dma_subdevice(dev)) {
+-- 
+2.47.3
+

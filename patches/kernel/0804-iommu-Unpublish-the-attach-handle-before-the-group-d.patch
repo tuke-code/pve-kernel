@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nicolin Chen <nicolinc@nvidia.com>
+Date: Tue, 3 Nov 2026 10:07:00 -0800
+Subject: [PATCH] iommu: Unpublish the attach handle before the group detach
+ callback
+
+The group->pasid_array entry is erased only after the detach callback has
+returned, so the outgoing attach handle stays published for the whole of
+that call. iommu_attach_handle_get() reads it under the xa_lock alone, not
+under the group mutex, so a fault raised in the meantime still finds that
+handle and the domain being detached, both of which the caller frees the
+moment that detach returns.
+
+Commit 5e9f822c9c68 ("iommu: Swap the order of setting group->pasid_array
+and calling attach op of iommu drivers") has fixed the attach path, while
+the detach path never got the symmetric change.
+
+Erase the entry ahead of the callback instead. A missing entry reads back
+as NULL from xa_load(), so that iommu_attach_handle_get() returns -ENOENT
+and the fault gets rejected rather than delivered against a domain that is
+on its way out.
+
+Fixes: 8519e689834a ("iommu: Extend domain attach group with handle support")
+Cc: stable@vger.kernel.org
+Reviewed-by: Kevin Tian <kevin.tian@intel.com>
+Reviewed-by: Yi Liu <yi.l.liu@intel.com>
+Reviewed-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Nicolin Chen <nicolinc@nvidia.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 2741a73b68c7048789a704be8d1298c4cfd2f558)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/iommu.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index 387122081a206..f2c09f4d91600 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -3952,8 +3952,12 @@ void iommu_detach_group_handle(struct iommu_domain *domain,
+ 			       struct iommu_group *group)
+ {
+ 	mutex_lock(&group->mutex);
+-	__iommu_group_set_core_domain(group);
++	/*
++	 * Unpublish the handle first, so it would not resolve to the detaching
++	 * domain once the driver is detaching it.
++	 */
+ 	xa_erase(&group->pasid_array, IOMMU_NO_PASID);
++	__iommu_group_set_core_domain(group);
+ 	mutex_unlock(&group->mutex);
+ }
+ EXPORT_SYMBOL_NS_GPL(iommu_detach_group_handle, "IOMMUFD_INTERNAL");
+-- 
+2.47.3
+

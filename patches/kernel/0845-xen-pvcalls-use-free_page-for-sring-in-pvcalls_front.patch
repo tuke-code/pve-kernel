@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ziheng Wei <zihengw03@163.com>
+Date: Sun, 6 Dec 2026 16:14:31 +0800
+Subject: [PATCH] xen/pvcalls: use free_page() for sring in
+ pvcalls_front_remove()
+
+pvcalls_front_probe() allocates bedata->ring.sring with
+__get_free_page(), but pvcalls_front_remove() frees it with kfree(),
+causing a page-allocator vs slab-allocator mismatch on disconnect or
+probe error unwind.
+
+Use free_page((unsigned long)bedata->ring.sring) instead, matching
+pvcalls_front_free_map().
+
+Found by LLM-assisted static analysis. Compile-tested on x86_64.
+
+Fixes: aa7ba3767830 ("xen/pvcalls: implement frontend disconnect")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ziheng Wei <zihengw03@163.com>
+Reviewed-by: Juergen Gross <jgross@suse.com>
+Signed-off-by: Juergen Gross <jgross@suse.com>
+Message-ID: <20261206081431.97210-1-zihengw03@163.com>
+(cherry picked from commit ddf0c1dce859470277031f6b5a8a9e00d0f47755)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/xen/pvcalls-front.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/xen/pvcalls-front.c b/drivers/xen/pvcalls-front.c
+index 3e7aa807c3173..8f250c4251634 100644
+--- a/drivers/xen/pvcalls-front.c
++++ b/drivers/xen/pvcalls-front.c
+@@ -1200,7 +1200,7 @@ static void pvcalls_front_remove(struct xenbus_device *dev)
+ 	}
+ 	if (bedata->ref != -1)
+ 		gnttab_end_foreign_access(bedata->ref, NULL);
+-	kfree(bedata->ring.sring);
++	free_page((unsigned long)bedata->ring.sring);
+ 	kfree(bedata);
+ 	xenbus_switch_state(dev, XenbusStateClosed);
+ }
+-- 
+2.47.3
+

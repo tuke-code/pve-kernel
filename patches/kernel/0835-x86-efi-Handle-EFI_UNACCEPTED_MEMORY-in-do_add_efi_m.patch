@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Kiryl Shutsemau (Meta)" <kas@kernel.org>
+Date: Wed, 25 Nov 2026 17:33:36 +0000
+Subject: [PATCH] x86/efi: Handle EFI_UNACCEPTED_MEMORY in do_add_efi_memmap()
+
+The EFI stub reports unaccepted memory to the kernel as E820 RAM.
+do_add_efi_memmap() has no case for EFI_UNACCEPTED_MEMORY and adds the
+same range again as E820_TYPE_RESERVED. e820__update_table() resolves
+the overlap in favour of the reserved type, so the kernel never uses
+the range.
+
+do_add_efi_memmap() runs when soft reservation is enabled and the
+firmware marks any conventional memory EFI_MEMORY_SP; that takes no
+command-line option. It also runs with the add_efi_memmap boot
+parameter. A TDX or SEV-SNP guest booted either way loses the memory the
+firmware left unaccepted, and it does not show up in MemTotal.
+
+Add unaccepted memory as RAM, as the stub does. Without
+CONFIG_UNACCEPTED_MEMORY the kernel cannot accept it, so keep it
+reserved there.
+
+Fixes: 745e3ed85f71 ("efi/libstub: Implement support for unaccepted memory")
+Reported-by: Mike Rapoport <rppt@kernel.org>
+Cc: stable@vger.kernel.org
+Signed-off-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Reviewed-by: Ard Biesheuvel <ardb@kernel.org>
+Reviewed-by: Pankaj Gupta <pankaj.gupta@amd.com>
+Tested-by: Pankaj Gupta <pankaj.gupta@amd.com>
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+(cherry picked from commit b043ca8d1c8bec92df40fee492f6d1a2ef647087)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ arch/x86/platform/efi/efi.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/x86/platform/efi/efi.c b/arch/x86/platform/efi/efi.c
+index a649f282aacd5..8e50153dcffef 100644
+--- a/arch/x86/platform/efi/efi.c
++++ b/arch/x86/platform/efi/efi.c
+@@ -150,6 +150,12 @@ static void __init do_add_efi_memmap(void)
+ 		case EFI_PERSISTENT_MEMORY:
+ 			e820_type = E820_TYPE_PMEM;
+ 			break;
++		case EFI_UNACCEPTED_MEMORY:
++			if (IS_ENABLED(CONFIG_UNACCEPTED_MEMORY))
++				e820_type = E820_TYPE_RAM;
++			else
++				e820_type = E820_TYPE_RESERVED;
++			break;
+ 		default:
+ 			/*
+ 			 * EFI_RESERVED_TYPE EFI_RUNTIME_SERVICES_CODE
+-- 
+2.47.3
+

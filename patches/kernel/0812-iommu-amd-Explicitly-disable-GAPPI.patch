@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Naveen N Rao (AMD)" <naveen@kernel.org>
+Date: Fri, 4 Dec 2026 09:56:36 +0000
+Subject: [PATCH] iommu/amd: Explicitly disable GAPPI
+
+Since commit b03500f03ea0 ("KVM: SVM: Generate GA log IRQs only if the
+associated vCPUs is blocking"), running a VM with AVIC enabled and a
+passed-through (VFIO) device can result in unexpected host interrupts
+with kernel log messages such as:
+  No irq handler for 99.39
+
+Or worse, the host hangs, or panics with:
+  Kernel panic - not syncing: Unexpected external interrupt 0x80
+
+AMD IOMMU supports GAPPI mode (Guest APIC Physical Processor Interrupt)
+wherein device interrupts for vCPUs that are not running can result in
+host interrupts. More specifically, if IRTE[IsRun]=0 and
+IRTE[GALogIntr]=0, and if GAPPI mode is enabled, IOMMU sends a host
+interrupt to IRTE[destination] with vector number derived from the low
+byte of IRTE[GATag] (which KVM populates with the vCPU index).
+
+Prior to the above commit, KVM never cleared IRTE[GALogIntr] and so
+device interrupts for non-running vCPUs always resulted in a GALog
+entry, with an optional GALog interrupt to the host. Since the above
+commit, KVM clears IRTE[GALogIntr] if the vCPU is scheduled out without
+blocking, which can trigger GAPPI interrupts if GAPPI mode is enabled.
+
+GAPPI mode is controlled by GAPPIEn in the IOMMU Control register with a
+reset value of 0 and Linux never sets it. So, GAPPI mode is not enabled
+by default. However, enabling SEV-SNP in the BIOS sets GAPPIEn to 1
+resulting in GAPPI mode being enabled on boot.
+
+Fix this by disabling GAPPI mode in iommu_disable(). Disabling GAPPI
+mode in kdump path is left for the series that enables GAPPI, since
+GAPPI is never otherwise left enabled by Linux kernel today.
+
+Fixes: b03500f03ea0 ("KVM: SVM: Generate GA log IRQs only if the associated vCPUs is blocking")
+Cc: stable@vger.kernel.org
+Signed-off-by: Naveen N Rao (AMD) <naveen@kernel.org>
+Signed-off-by: Vasant Hegde <vasant.hegde@amd.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit b9475ab215e982a2a4c82073ceed7275e89f9be0)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/amd/amd_iommu_types.h | 1 +
+ drivers/iommu/amd/init.c            | 3 +++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/drivers/iommu/amd/amd_iommu_types.h b/drivers/iommu/amd/amd_iommu_types.h
+index 8cf4d7ea542a2..0c28ab6898c71 100644
+--- a/drivers/iommu/amd/amd_iommu_types.h
++++ b/drivers/iommu/amd/amd_iommu_types.h
+@@ -191,6 +191,7 @@
+ #define CONTROL_EPH_EN		45
+ #define CONTROL_XT_EN		50
+ #define CONTROL_INTCAPXT_EN	51
++#define CONTROL_GAPPI_EN	55
+ #define CONTROL_GCR3TRPMODE	58
+ #define CONTROL_IRTCACHEDIS	59
+ #define CONTROL_SNPAVIC_EN	61
+diff --git a/drivers/iommu/amd/init.c b/drivers/iommu/amd/init.c
+index 0c3cbbc1006e2..491c78ca83dc7 100644
+--- a/drivers/iommu/amd/init.c
++++ b/drivers/iommu/amd/init.c
+@@ -468,6 +468,9 @@ static void iommu_disable(struct amd_iommu *iommu)
+ 	iommu_feature_disable(iommu, CONTROL_GALOG_EN);
+ 	iommu_feature_disable(iommu, CONTROL_GAINT_EN);
+ 
++	/* Disable IOMMU GAPPI */
++	iommu_feature_disable(iommu, CONTROL_GAPPI_EN);
++
+ 	/* Disable IOMMU PPR logging */
+ 	iommu_feature_disable(iommu, CONTROL_PPRLOG_EN);
+ 	iommu_feature_disable(iommu, CONTROL_PPRINT_EN);
+-- 
+2.47.3
+

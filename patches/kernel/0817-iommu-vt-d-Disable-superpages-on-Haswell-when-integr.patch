@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tobias Laas <tobias.laas@posteo.de>
+Date: Wed, 16 Dec 2026 15:55:21 +0800
+Subject: [PATCH] iommu/vt-d: Disable superpages on Haswell when integrated
+ graphics is enabled
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Intel Haswell client processors have two DMAR units, one for the
+integrated graphics (dmar0) and one for all other devices (dmar1). While
+the latter supports superpages, they must be disabled when the integrated
+graphics is enabled to avoid DMAR faults. According to section 3.1 of
+volume 1 of the Intel Haswell client datasheets (328897-010, 328901-006
+and 329001-007), the BIOS is required to disable superpages in this case,
+but unfortunately some implementations fail to do so.
+
+This can result in DMAR faults such as:
+DMAR: DRHD: handling fault status reg 3
+DMAR: [DMA: Write NO_PASID] Request device [0000:00:1f.2] fault addr
+0xff400000 [fault reason 0x0c] non-zero reserved fields in PTE
+
+Before v6.13-rc1, the superpage level used was the smallest common
+denominator across all DMAR units. Since the Haswell graphics DMAR unit
+reports SLLPS = 0, superpages were not used when the integrated graphics
+was enabled. In this case, the BIOS exposes two DMAR units; it only
+exposes one DMAR unit when integrated graphics is disabled.
+
+Commit c376a3456d8b ("iommu/vt-d: Remove domain_update_iommu_cap()")
+changed this by determining the supported superpage level independently
+for each DMAR unit. So the non-graphics DMAR unit can now use superpage
+mappings even though the graphics DMAR unit does not support them,
+resulting in the faults described above.
+
+Various non-graphics devices can trigger these when intel_iommu=on,
+including an NVIDIA GeForce GTX 970 passed through to a QEMU/KVM guest,
+an AMD Radeon RX 5500 XT, and the Intel AHCI controller (device 1f.2).
+
+The issue is more easily triggered with commit 9b8b84879d4a ("block:
+Increase BLK_DEF_MAX_SECTORS_CAP") 6.17-rc1, which increased the default
+max_sectors limit from 2560 to 8192. Since a superpage mapping can be used
+for I/O requests when max_sectors >= 4089, this change uncovers the problem
+on my system: the kernel fails to mount the rootfs (XFS) on a SATA SSD
+connected to the Intel AHCI controller due to DMAR faults.
+
+The issue can also be reproduced with the following commands:
+echo 4096 > /sys/block/sda/queue/max_sectors_kb # Only needed before
+                                                # v6.17-rc1
+echo 64 > /proc/sys/vm/nr_hugepages
+fio --name=sp --filename=/dev/sda --direct=1 --readonly \
+    --rw=read --bs=2M --iomem=mmaphuge --iodepth=8 --ioengine=libaio \
+    --runtime=30 --time_based
+
+Since booting with intel_iommu=on,sp_off avoids the problem, disable
+superpages early during boot with a PCI class fixup when a Haswell
+integrated graphics device is present (using INTEL_HSW_IDS from
+include/drm/intel/pciids.h ).
+
+The issue appears to be limited to Haswell client processors: earlier
+Intel Core generations do not support superpages in their IOMMUs, while
+both DMAR units support superpages starting with Broadwell.
+
+Tested on an ASRock H97M Pro4 mainboard (BIOS P2.30) with an Intel Core
+i5-4590 CPU and a Samsung SSD 860 PRO 1TB (FW: RVM02B6Q).
+
+Fixes: c376a3456d8b ("iommu/vt-d: Remove domain_update_iommu_cap()")
+Reported-by: Johnathan Chan <johnathanc@novasilicon.dev>
+Closes: https://lore.kernel.org/20260929151832.80069-1-johnathanc@novasilicon.dev
+Reported-by: Šimon Pospíchal <70sp@protonmail.com>
+Closes: https://lore.kernel.org/56ce85d5-e0b9-407c-9a86-708111a8a509@linux.intel.com
+Reported-by: Aigeus <info@aigeus.net>
+Closes: https://lore.kernel.org/4jYFZS1pGVz2ScQ9@mailsubfra1001.protonmail.ch
+Reported-by: Tobias Laas <tobias.laas@posteo.de>
+Closes: https://lore.kernel.org/5ad27a97aafbc08a8702d5b90d09cd59@posteo.de
+Reported-by: Łukasz Sobala <lsobala1@gmail.com>
+Closes: https://lore.kernel.org/CAMmVqTEg=iT5-MqKZpr3iKepk3RZH2qAUQJjB6ihbuFLbxAJBQ@mail.gmail.com
+Suggested-by: Bart Van Assche <bvanassche@acm.org>
+Suggested-by: Laurence Oberman <loberman@redhat.com>
+Suggested-by: Łukasz Sobala <lsobala1@gmail.com>
+Suggested-by: Baolu Lu <baolu.lu@linux.intel.com>
+Link: https://askubuntu.com/q/1565093
+Link: https://bugzilla.kernel.org/show_bug.cgi?id=220693
+Link: https://bugzilla.kernel.org/show_bug.cgi?id=221545
+Link: https://bugs.debian.org/1112627
+Link: https://github.com/omacom/omarchy/issues/12550
+Link: https://github.com/omacom/omarchy/issues/14160
+Link: https://lore.kernel.org/03b47c34-ba4b-e91a-21a9-086dffdf8dce@yawk.at
+Signed-off-by: Tobias Laas <tobias.laas@posteo.de>
+Co-developed-by: Johnathan Chan <johnathanc@novasilicon.dev>
+Signed-off-by: Johnathan Chan <johnathanc@novasilicon.dev>
+Co-developed-by: Šimon Pospíchal <70sp@protonmail.com>
+Signed-off-by: Šimon Pospíchal <70sp@protonmail.com>
+Reviewed-by: Laurence Oberman <loberman@redhat.com>
+Tested-by: Łukasz Sobala <lsobala1@gmail.com>
+Tested-by: Johnathan Chan <johnathanc@novasilicon.dev>
+Cc: stable@vger.kernel.org
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit bbcbba7d614b50a769c0c269aba9a8c926f39c44)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/iommu.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/drivers/iommu/intel/iommu.c b/drivers/iommu/intel/iommu.c
+index 7fd67e634910f..a6eb9db819940 100644
+--- a/drivers/iommu/intel/iommu.c
++++ b/drivers/iommu/intel/iommu.c
+@@ -23,6 +23,7 @@
+ #include <linux/syscore_ops.h>
+ #include <linux/tboot.h>
+ #include <uapi/linux/iommufd.h>
++#include <drm/intel/pciids.h>
+ 
+ #include "iommu.h"
+ #include "../dma-iommu.h"
+@@ -4170,6 +4171,37 @@ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x2e30, quirk_iommu_rwbf);
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x2e40, quirk_iommu_rwbf);
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x2e90, quirk_iommu_rwbf);
+ 
++#define INTEL_DEV_ID(_id, ...) (_id)
++static const unsigned short intel_haswell_igfx_dev_ids[] = {
++	INTEL_HSW_IDS(INTEL_DEV_ID)
++};
++
++static void quirk_iommu_no_superpage(struct pci_dev *dev)
++{
++	int i;
++
++	if (!iommu_detected || !intel_iommu_superpage)
++		return;
++	/*
++	 * Haswell requires superpages to be disabled when integrated
++	 * graphics is enabled
++	 */
++	for (i = 0; i < ARRAY_SIZE(intel_haswell_igfx_dev_ids); i++) {
++		if (dev->device == intel_haswell_igfx_dev_ids[i]) {
++			if (risky_device(dev))
++				return;
++
++			pci_info(dev, "Disabling IOMMU superpages\n");
++			intel_iommu_superpage = 0;
++			break;
++		}
++	}
++}
++
++DECLARE_PCI_FIXUP_CLASS_HEADER(PCI_VENDOR_ID_INTEL, PCI_ANY_ID,
++			       PCI_BASE_CLASS_DISPLAY, 16,
++			       quirk_iommu_no_superpage);
++
+ #define GGC 0x52
+ #define GGC_MEMORY_SIZE_MASK	(0xf << 8)
+ #define GGC_MEMORY_SIZE_NONE	(0x0 << 8)
+-- 
+2.47.3
+

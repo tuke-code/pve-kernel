@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ada Couprie Diaz <ada.coupriediaz@arm.com>
+Date: Mon, 23 Nov 2026 17:15:57 +0000
+Subject: [PATCH] arm64: head: set __entry_task along with task setup
+
+`__entry_task` is only set after the first `switch_to()`, despite
+a proper task being set up in SP_EL0 as soon as CPUs go through
+`__{primary,secondary}_switched()`.
+
+As SDEI can interrupt execution at any time, it can interrupt before
+the first `switch_to()`[0] and use a NULL `__entry_task`
+to set its current task.
+
+Set `__entry_task` as soon as we have a proper task set up in
+`init_cpu_task()` in case we get interrupted before switching threads.
+
+Remove the second paragraph of the comment on `__entry_task`, as it has
+been incorrect since the introduction of SDEI, and even more so
+with this change.
+
+[0]: This can only happen on secondary CPUs first brought online after
+     initial boot :
+     - all CPUs onlined at boot-time switch at least once
+       before drivers are probed ;
+     - hotplugged CPUs that booted once still have their `__entry_task`
+       in memory, so it would not be NULL.
+
+Fixes: f5df26961853 ("arm64: kernel: Add arch-specific SDEI entry code and CPU masking")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ada Couprie Diaz <ada.coupriediaz@arm.com>
+Signed-off-by: Will Deacon <will@kernel.org>
+(cherry picked from commit 107c0fa2e3e25b62418e17921e89b9ce89f7e195)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ arch/arm64/kernel/head.S    | 3 +++
+ arch/arm64/kernel/process.c | 3 ---
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index 87a822e5c4ca8..ba4830c649bf4 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -210,6 +210,9 @@ SYM_CODE_END(preserve_boot_args)
+ 	ldr	w\tmp2, [\tsk, #TSK_TI_CPU]
+ 	ldr	\tmp1, [\tmp1, \tmp2, lsl #3]
+ 	set_this_cpu_offset \tmp1
++
++	adr_l	\tmp2, __entry_task
++	str	\tsk, [\tmp2, \tmp1]
+ 	.endm
+ 
+ /*
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index 0745c330d7436..2b615fe3c40af 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -582,9 +582,6 @@ static void ssbs_thread_switch(struct task_struct *next)
+ /*
+  * We store our current task in sp_el0, which is clobbered by userspace. Keep a
+  * shadow copy so that we can restore this upon entry from userspace.
+- *
+- * This is *only* for exception entry from EL0, and is not valid until we
+- * __switch_to() a user task.
+  */
+ DEFINE_PER_CPU(struct task_struct *, __entry_task);
+ 
+-- 
+2.47.3
+

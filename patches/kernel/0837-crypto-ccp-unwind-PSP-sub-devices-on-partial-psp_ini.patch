@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kim Phillips <kim.phillips@amd.com>
+Date: Mon, 16 Nov 2026 14:36:22 -0600
+Subject: [PATCH] crypto: ccp - unwind PSP sub-devices on partial psp_init()
+ failure
+
+psp_init() initializes sub-devices sequentially but returns immediately
+on the first failure, leaving earlier sub-devices registered. Its caller
+psp_dev_init() then sets sp->psp_data = NULL, so the later
+psp_dev_destroy() on unbind bails out early and never unregisters them.
+
+Non-devm resources such as the /dev/sev and /dev/dbc character devices
+stay globally visible while their devm-allocated backing structures are
+freed by the driver core, giving a use-after-free if userspace opens the
+orphaned device.
+
+Add reverse-order unwind labels to psp_init() so each sub-device is torn
+down before the error is propagated. Every *_dev_destroy() is already
+NULL-guarded on its own psp->*_data pointer, so skipped or unreached
+sub-devices are no-ops.
+
+sp_init() continues to ignore the psp_dev_init() return value on
+purpose: a PSP failure must not fail the probe, as the CCP can still
+initialize successfully.
+
+Fixes: 33960acccfbd ("crypto: ccp - add TEE support for Raven Ridge")
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://sashiko.dev/#/bug/linux-0de87f0c-0f5a-4dad-8ef1-f49844eb4cce
+Cc: Tom Lendacky <thomas.lendacky@amd.com>
+Cc: Rijo Thomas <Rijo-john.Thomas@amd.com>
+Cc: Mario Limonciello <mario.limonciello@amd.com>
+Cc: stable@vger.kernel.org
+Signed-off-by: Kim Phillips <kim.phillips@amd.com>
+Reviewed-by: Mario Limonciello (AMD) <superm1@kernel.org>
+Reviewed-by: Rijo Thomas <Rijo-john.Thomas@amd.com>
+Reviewed-by: Serge Hallyn (AMD) <sergeh@kernel.org>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit e352cd339d428efb51632ff7980f09468e522288)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/crypto/ccp/psp-dev.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/crypto/ccp/psp-dev.c b/drivers/crypto/ccp/psp-dev.c
+index b14ce51065d5d..3d9341c2876df 100644
+--- a/drivers/crypto/ccp/psp-dev.c
++++ b/drivers/crypto/ccp/psp-dev.c
+@@ -207,19 +207,19 @@ static int psp_init(struct psp_device *psp)
+ 	if (!psp_check_tee_support(psp)) {
+ 		ret = tee_dev_init(psp);
+ 		if (ret)
+-			return ret;
++			goto e_sev;
+ 	}
+ 
+ 	if (!psp_check_sfs_support(psp)) {
+ 		ret = sfs_dev_init(psp);
+ 		if (ret)
+-			return ret;
++			goto e_tee;
+ 	}
+ 
+ 	if (psp->vdata->platform_access) {
+ 		ret = platform_access_dev_init(psp);
+ 		if (ret)
+-			return ret;
++			goto e_sfs;
+ 	}
+ 
+ 	/* dbc must come after platform access as it tests the feature */
+@@ -227,15 +227,28 @@ static int psp_init(struct psp_device *psp)
+ 	    psp->capability.dbc_thru_ext) {
+ 		ret = dbc_dev_init(psp);
+ 		if (ret)
+-			return ret;
++			goto e_platform_access;
+ 	}
+ 
+ 	/* HSTI uses platform access on some systems. */
+ 	ret = psp_init_hsti(psp);
+ 	if (ret)
+-		return ret;
++		goto e_dbc;
+ 
+ 	return 0;
++
++e_dbc:
++	dbc_dev_destroy(psp);
++e_platform_access:
++	platform_access_dev_destroy(psp);
++e_sfs:
++	sfs_dev_destroy(psp);
++e_tee:
++	tee_dev_destroy(psp);
++e_sev:
++	sev_dev_destroy(psp);
++
++	return ret;
+ }
+ 
+ int psp_dev_init(struct sp_device *sp)
+-- 
+2.47.3
+

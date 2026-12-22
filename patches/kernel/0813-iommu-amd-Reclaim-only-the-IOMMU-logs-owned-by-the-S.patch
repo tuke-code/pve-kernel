@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ashish Kalra <ashish.kalra@amd.com>
+Date: Mon, 7 Dec 2026 19:52:46 +0000
+Subject: [PATCH] iommu/amd: Reclaim only the IOMMU logs owned by the SNP
+ firmware
+
+At SNP_INIT, the SNP firmware takes ownership of the IOMMU event log, PPR
+log and completion wait buffer pages that are programmed into the IOMMU,
+and amd_iommu_snp_disable() transitions them back to shared after
+SNP_SHUTDOWN_EX.
+
+However, the PPR log is allocated for every IOMMU that supports PPR but
+is only programmed into the IOMMU when amd_iommu_gt_ppr_supported() is
+true. On systems whose IOMMUs support PPR but not guest translation, the
+PPR log is never owned by the firmware, and reclaiming it fails when it
+starts on a 2MB boundary:
+
+  AMD-Vi: IOMMU PFN 11b800 not assigned in RMP table
+  ccp 0000:01:00.5: SNP IOMMU shutdown failed
+
+Only reclaim the event log and PPR log if the IOMMU's base address
+register for the log points to the buffer. These registers are locked
+while SNP is enabled in the IOMMU, so they match what the firmware took
+ownership of.
+
+Fixes: f366a8dac1b8 ("iommu/amd: Clean up RMP entries for IOMMU pages during SNP shutdown")
+Signed-off-by: Ashish Kalra <ashish.kalra@amd.com>
+Cc: stable@vger.kernel.org
+Reviewed-by: Tom Lendacky <thomas.lendacky@amd.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 14ebf8fcf1216b3634518a1c73eed9dcd2c82dcb)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/amd/init.c | 37 +++++++++++++++++++++++++++++++------
+ 1 file changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/iommu/amd/init.c b/drivers/iommu/amd/init.c
+index 491c78ca83dc7..ef0cd8703d113 100644
+--- a/drivers/iommu/amd/init.c
++++ b/drivers/iommu/amd/init.c
+@@ -4176,6 +4176,19 @@ static int iommu_make_shared(void *va, size_t size)
+ 	return 0;
+ }
+ 
++/* Check whether the log base address register at @offset points to @buf */
++static bool iommu_log_buffer_in_use(struct amd_iommu *iommu, void *buf, u32 offset)
++{
++	u64 base;
++
++	if (!buf)
++		return false;
++
++	base = readq(iommu->mmio_base + offset) & PM_ADDR_MASK;
++
++	return base == (iommu_virt_to_phys(buf) & PM_ADDR_MASK);
++}
++
+ int amd_iommu_snp_disable(void)
+ {
+ 	struct amd_iommu *iommu;
+@@ -4184,14 +4197,26 @@ int amd_iommu_snp_disable(void)
+ 	if (!amd_iommu_snp_en)
+ 		return 0;
+ 
++	/*
++	 * The SNP firmware takes ownership of the IOMMU logs whose locations are
++	 * programmed into the IOMMU when SNP is initialized, and those base
++	 * address registers are locked while SNP is enabled in the IOMMU. A log
++	 * is allocated but not necessarily programmed (e.g. the PPR log when it
++	 * is not used), so only reclaim a log if its base address register
++	 * points to it.
++	 */
+ 	for_each_iommu(iommu) {
+-		ret = iommu_make_shared(iommu->evt_buf, amd_iommu_evtlog_size);
+-		if (ret)
+-			return ret;
++		if (iommu_log_buffer_in_use(iommu, iommu->evt_buf, MMIO_EVT_BUF_OFFSET)) {
++			ret = iommu_make_shared(iommu->evt_buf, amd_iommu_evtlog_size);
++			if (ret)
++				return ret;
++		}
+ 
+-		ret = iommu_make_shared(iommu->ppr_log, amd_iommu_pprlog_size);
+-		if (ret)
+-			return ret;
++		if (iommu_log_buffer_in_use(iommu, iommu->ppr_log, MMIO_PPR_LOG_OFFSET)) {
++			ret = iommu_make_shared(iommu->ppr_log, amd_iommu_pprlog_size);
++			if (ret)
++				return ret;
++		}
+ 
+ 		ret = iommu_make_shared((void *)iommu->cmd_sem, PAGE_SIZE);
+ 		if (ret)
+-- 
+2.47.3
+

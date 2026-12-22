@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lu Baolu <baolu.lu@linux.intel.com>
+Date: Mon, 7 Dec 2026 14:34:14 +0800
+Subject: [PATCH] iommu/vt-d: Set FPD when tearing down a PASID entry with
+ fault_ignore
+
+When an SVA process exits, intel_mm_release() tears down its PASID entry
+with fault_ignore=true. It does not drain the PRQ at that point. Instead,
+it is supposed to leave the FPD bit set. Later, when the device is
+unbound, the driver checks for this bit and drains the PRQ.
+
+Commit 75ed00055c05 ("iommu/vt-d: Clear Present bit before tearing down
+PASID entry") changed the teardown order. It clears the Present bit
+before calling intel_pasid_clear_entry(), which sets the FPD bit only
+if the entry is still present. As a result, FPD is not set and the
+entire entry is cleared, so the PRQ is not drained for that PASID
+during unbind:
+
+  intel_mm_release()
+    intel_pasid_tear_down_entry(fault_ignore=true)
+      pasid_clear_present()
+      intel_pasid_clear_entry()       <- P=0, so FPD is not set
+  ...
+  iommu_sva_unbind_device()
+    iommu_detach_device_pasid()
+      blocking_domain_set_dev_pasid()
+        intel_pasid_tear_down_entry(fault_ignore=false)
+          !present && !FPD            <- return, no PRQ drain
+        intel_iommu_disable_iopf()
+          iopf_queue_remove_device()  <- groups still queued
+  kfree(handle)                       <- handle still used by iopf work
+
+Page requests queued before process exit may later be handled by
+iommu_sva_handle_iopf() after the SVA attach handle has been freed,
+causing a use-after-free. Fix this by setting FPD in the same write
+that clears the Present bit when fault_ignore is requested.
+
+Also drop the WARN_ON() for a non-present entry without FPD. Since the
+offending commit, a concurrent teardown can see such an entry before
+it is zeroed. Flush the cache after clearing an FPD-only entry, as other
+PASID entry updates do on non-coherent hardware.
+
+Fixes: 75ed00055c05 ("iommu/vt-d: Clear Present bit before tearing down PASID entry")
+Cc: stable@vger.kernel.org
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 16da03168bc0292f7663f4c294939d707161f647)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/pasid.c | 28 ++++++++++------------------
+ drivers/iommu/intel/pasid.h | 11 +++++++++++
+ 2 files changed, 21 insertions(+), 18 deletions(-)
+
+diff --git a/drivers/iommu/intel/pasid.c b/drivers/iommu/intel/pasid.c
+index 3987ed4bbe08f..02e41a3858c4f 100644
+--- a/drivers/iommu/intel/pasid.c
++++ b/drivers/iommu/intel/pasid.c
+@@ -178,21 +178,6 @@ static struct pasid_entry *intel_pasid_get_entry(struct device *dev, u32 pasid)
+ /*
+  * Interfaces for PASID table entry manipulation:
+  */
+-static void
+-intel_pasid_clear_entry(struct device *dev, u32 pasid, bool fault_ignore)
+-{
+-	struct pasid_entry *pe;
+-
+-	pe = intel_pasid_get_entry(dev, pasid);
+-	if (WARN_ON(!pe))
+-		return;
+-
+-	if (fault_ignore && pasid_pte_is_present(pe))
+-		pasid_clear_entry_with_fpd(pe);
+-	else
+-		pasid_clear_entry(pe);
+-}
+-
+ static void
+ pasid_cache_invalidation_with_pasid(struct intel_iommu *iommu,
+ 				    u16 did, u32 pasid)
+@@ -253,7 +238,6 @@ void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
+ 
+ 	if (!pasid_pte_is_present(pte)) {
+ 		if (!pasid_pte_is_fault_disabled(pte)) {
+-			WARN_ON(READ_ONCE(pte->val[0]) != 0);
+ 			spin_unlock(&iommu->lock);
+ 			return;
+ 		}
+@@ -266,6 +250,8 @@ void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
+ 		 */
+ 		pasid_clear_entry(pte);
+ 		spin_unlock(&iommu->lock);
++		if (!ecap_coherent(iommu->ecap))
++			clflush_cache_range(pte, sizeof(*pte));
+ 		intel_iommu_drain_pasid_prq(dev, pasid);
+ 
+ 		return;
+@@ -273,7 +259,10 @@ void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
+ 
+ 	did = pasid_get_domain_id(pte);
+ 	pgtt = pasid_pte_get_pgtt(pte);
+-	pasid_clear_present(pte);
++	if (fault_ignore)
++		pasid_clear_present_set_fpd(pte);
++	else
++		pasid_clear_present(pte);
+ 	spin_unlock(&iommu->lock);
+ 
+ 	if (!ecap_coherent(iommu->ecap))
+@@ -287,7 +276,10 @@ void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
+ 		iommu->flush.flush_iotlb(iommu, did, 0, 0, DMA_TLB_DSI_FLUSH);
+ 
+ 	devtlb_invalidation_with_pasid(iommu, dev, pasid);
+-	intel_pasid_clear_entry(dev, pasid, fault_ignore);
++	if (fault_ignore)
++		pasid_clear_entry_with_fpd(pte);
++	else
++		pasid_clear_entry(pte);
+ 	if (!ecap_coherent(iommu->ecap))
+ 		clflush_cache_range(pte, sizeof(*pte));
+ 
+diff --git a/drivers/iommu/intel/pasid.h b/drivers/iommu/intel/pasid.h
+index 48d3bb6b68dea..af798a6ee1211 100644
+--- a/drivers/iommu/intel/pasid.h
++++ b/drivers/iommu/intel/pasid.h
+@@ -251,6 +251,17 @@ static inline void pasid_clear_present(struct pasid_entry *pe)
+ 	dma_wmb();
+ }
+ 
++/*
++ * Clear the Present bit and set the FPD bit in a single write, so that
++ * hardware never sees the entry non-present without FPD.
++ */
++static inline void pasid_clear_present_set_fpd(struct pasid_entry *pe)
++{
++	pasid_set_bits(&pe->val[0], PASID_PTE_PRESENT | PASID_PTE_FPD,
++		       PASID_PTE_FPD);
++	dma_wmb();
++}
++
+ /*
+  * Setup Page Walk Snoop bit (Bit 87) of a scalable mode PASID
+  * entry.
+-- 
+2.47.3
+

@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Suyuan Wang <stevewong@hust.edu.cn>
+Date: Wed, 18 Nov 2026 14:21:32 +0000
+Subject: [PATCH] crypto: ccp - Require a writable file for SNP_COMMIT
+
+sev_ioctl() works out whether the file was opened for writing and passes
+that down to every command that changes platform state:
+
+	bool writable = file->f_mode & FMODE_WRITE;
+	...
+	case SNP_SET_CONFIG:
+		ret = sev_ioctl_do_snp_set_config(&input, writable);
+
+SNP_COMMIT is the exception. sev_ioctl_do_snp_commit() takes no writable
+argument and runs SEV_CMD_SNP_COMMIT unconditionally, so a process that
+opened /dev/sev read-only can still commit the SNP firmware version.
+Committing the current firmware updates the committed version and the
+reported TCB, and prevents rolling back to a previously committed
+firmware version -- the kind of state change the FMODE_WRITE check
+exists to gate.
+
+Pass writable to sev_ioctl_do_snp_commit() and reject the command with
+-EPERM on a read-only file, like the other state-changing commands
+(reset, PEK/PDH gen, PEK import, SNP_SET_CONFIG, VLEK_LOAD).
+
+Found with a static analysis tool and checked by hand.
+
+Fixes: fad133c79afa ("crypto: ccp: Add the SNP_COMMIT command")
+Cc: stable@vger.kernel.org
+Co-developed-by: Kaixuan Li <kaixuan.li@ntu.edu.sg>
+Signed-off-by: Kaixuan Li <kaixuan.li@ntu.edu.sg>
+Signed-off-by: Suyuan Wang <stevewong@hust.edu.cn>
+Acked-by: Tom Lendacky <thomas.lendacky@amd.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+(cherry picked from commit ee41e07089c1d4cf65e9d63285509e0622c5f3cf)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/crypto/ccp/sev-dev.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/crypto/ccp/sev-dev.c b/drivers/crypto/ccp/sev-dev.c
+index a05e679329c2c..d2b7c52d4812a 100644
+--- a/drivers/crypto/ccp/sev-dev.c
++++ b/drivers/crypto/ccp/sev-dev.c
+@@ -2436,11 +2436,14 @@ static int sev_ioctl_do_snp_platform_status(struct sev_issue_cmd *argp)
+ 	return ret;
+ }
+ 
+-static int sev_ioctl_do_snp_commit(struct sev_issue_cmd *argp)
++static int sev_ioctl_do_snp_commit(struct sev_issue_cmd *argp, bool writable)
+ {
+ 	struct sev_data_snp_commit buf;
+ 	int ret;
+ 
++	if (!writable)
++		return -EPERM;
++
+ 	buf.len = sizeof(buf);
+ 
+ 	ret = __sev_do_cmd_locked(SEV_CMD_SNP_COMMIT, &buf, &argp->error);
+@@ -2558,7 +2561,7 @@ static long sev_ioctl(struct file *file, unsigned int ioctl, unsigned long arg)
+ 		ret = sev_ioctl_do_snp_platform_status(&input);
+ 		break;
+ 	case SNP_COMMIT:
+-		ret = sev_ioctl_do_snp_commit(&input);
++		ret = sev_ioctl_do_snp_commit(&input, writable);
+ 		break;
+ 	case SNP_SET_CONFIG:
+ 		ret = sev_ioctl_do_snp_set_config(&input, writable);
+-- 
+2.47.3
+

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nicolin Chen <nicolinc@nvidia.com>
+Date: Tue, 3 Nov 2026 10:07:02 -0800
+Subject: [PATCH] iommu: Unpublish the old attach handle before the group
+ replace callback
+
+iommu_replace_group_handle() looks like it hides the detaching handle ahead
+of the driver callback. But in fact, xa_reserve() calls xa_cmpxchg(), which
+stores only when the current entry matches @old=NULL. For a replace, there
+must be an entry sitting there by definition (i.e. @old cannot be NULL), so
+the compare fails, XA_ZERO_ENTRY is never written, and the call decays into
+a plain read.
+
+Therefore, the old handle stays published during __iommu_group_set_domain()
+and only gets replaced after the call. This creates a window, during which
+an asynchronous fault path might hit UAF:
+
+  core, holding group->mutex          fault path, no group->mutex
+  ==========================          ===========================
+
+  xa_reserve()                    ,-- old handle stays published
+    no-op, the slot is occupied   |
+  __iommu_group_set_domain()      |
+    driver attach/detach ops      |
+        iopf_queue_flush_dev()    |
+                                  |   iommu_attach_handle_get()
+                                  |     reads old_handle
+  xa_store(new entry)             `-- window closes
+  mutex_unlock()
+  kfree(old_handle)  [caller]
+                                  UAF: old_handle->domain->iopf_handler()
+
+Replace the xa_reserve() with xa_store(XA_ZERO_ENTRY) to unpublish the old
+handle.
+
+Fixes: 8519e689834a ("iommu: Extend domain attach group with handle support")
+Cc: stable@vger.kernel.org
+Reviewed-by: Kevin Tian <kevin.tian@intel.com>
+Reviewed-by: Yi Liu <yi.l.liu@intel.com>
+Reviewed-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Nicolin Chen <nicolinc@nvidia.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 13e2526e6263718552f44397adcdff92f8235f3a)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/iommu.c | 23 +++++++++++++----------
+ 1 file changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/iommu/iommu.c b/drivers/iommu/iommu.c
+index eb69a3bd1c7f4..e9794e1b9fbdb 100644
+--- a/drivers/iommu/iommu.c
++++ b/drivers/iommu/iommu.c
+@@ -3986,7 +3986,7 @@ int iommu_replace_group_handle(struct iommu_group *group,
+ 			       struct iommu_domain *new_domain,
+ 			       struct iommu_attach_handle *handle)
+ {
+-	void *curr, *entry;
++	void *curr, *entry, *old;
+ 	int ret;
+ 
+ 	if (!new_domain || !handle)
+@@ -3994,22 +3994,25 @@ int iommu_replace_group_handle(struct iommu_group *group,
+ 
+ 	mutex_lock(&group->mutex);
+ 	entry = iommu_make_pasid_array_entry(new_domain, handle);
+-	ret = xa_reserve(&group->pasid_array, IOMMU_NO_PASID, GFP_KERNEL);
+-	if (ret)
++	/*
++	 * iommu_attach_handle_get() runs without the group mutex, so unpublish
++	 * the old handle before the driver callback: a fault must not resolve
++	 * to either domain while the switch is in progress. This reserves the
++	 * slot too, so the store below cannot fail.
++	 */
++	old = xa_store(&group->pasid_array, IOMMU_NO_PASID, XA_ZERO_ENTRY,
++		       GFP_KERNEL);
++	if (xa_is_err(old)) {
++		ret = xa_err(old);
+ 		goto err_unlock;
++	}
+ 
+ 	ret = __iommu_group_set_domain(group, new_domain);
+ 	if (ret)
+-		goto err_release;
++		entry = old; /* Restore the old handle */
+ 
+ 	curr = xa_store(&group->pasid_array, IOMMU_NO_PASID, entry, GFP_KERNEL);
+ 	WARN_ON(xa_is_err(curr));
+-
+-	mutex_unlock(&group->mutex);
+-
+-	return 0;
+-err_release:
+-	xa_release(&group->pasid_array, IOMMU_NO_PASID);
+ err_unlock:
+ 	mutex_unlock(&group->mutex);
+ 	return ret;
+-- 
+2.47.3
+

@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Matlack <dmatlack@google.com>
+Date: Thu, 19 Nov 2026 00:01:43 +0000
+Subject: [PATCH] vfio/pci: Hold memory_lock for all calls to
+ vfio_pci_set_power_state()
+
+Hold vdev->memory_lock for write when calling vfio_pci_set_power_state()
+from vfio_pci_core_disable() and vfio_pci_core_register_device(), and
+assert that the lock is held for all power state transitions, not just
+transitions out of D0.
+
+vfio_pci_core_disable() calls vfio_pci_set_power_state(vdev, PCI_D0)
+without holding memory_lock, which allows it to race with
+vfio_pci_core_sriov_configure() when userspace writes to sriov_numvfs
+while the device is being closed. If the user left the device in D3hot
+via a config space write, both threads can transition the device from
+D3hot to D0 concurrently. Since a config space write does not change
+the runtime PM status, the device stays RPM_ACTIVE, pm_runtime_resume()
+in the close path is a no-op, and vfio_pci_set_power_state() performs
+the D3hot->D0 transition.
+
+For devices with vdev->needs_pm_restore set (NoSoftRst-), this can
+result in:
+
+ - vfio_pci_core_disable() restoring the PF's BARs after
+   vfio_pci_core_sriov_configure() has enabled VFs, since the D3hot->D0
+   transition sleeps before restoring device state. This reproduces
+   reliably with vfio_pci_power_state_test and triggers the following
+   warning:
+
+     vfio-pci 0000:01:00.0: can't update enabled VF BAR0 [mem 0xe0200000000-0xe020001ffff 64bit pref]
+     WARNING: drivers/pci/iov.c:1062 at pci_iov_update_resource+0x170/0x3b0
+     Call Trace:
+      pci_update_resource+0x1a3/0x5b0
+      __pci_set_power_state+0x597/0xb90
+      vfio_pci_core_disable+0x13b/0x1180
+      vfio_pci_core_close_device+0x144/0x260
+      vfio_df_close+0xf2/0x210
+      vfio_df_unbind_iommufd+0x89/0x140
+      vfio_device_fops_release+0x85/0xf0
+      __fput+0x2d6/0x720
+      fput_close_sync+0xe8/0x180
+      __x64_sys_close+0x7f/0xc0
+      do_syscall_64+0xbc/0x320
+      entry_SYSCALL_64_after_hwframe+0x76/0x7e
+
+ - Both threads observing pdev->current_state >= PCI_D3hot and calling
+   pci_load_and_free_saved_state(pdev, &vdev->pm_save) concurrently,
+   resulting in a double-free of vdev->pm_save.
+
+vfio_pci_core_register_device() cannot race with other callers since
+the device is not yet registered and device_lock is held across probe,
+but take the lock there as well so that the lockdep assertion can be
+made unconditional and catch any future unlocked callers.
+
+Taking memory_lock in these paths does not introduce any new lock
+dependencies. vfio_pci_core_disable() already acquires memory_lock
+under dev_set->lock via vfio_pci_runtime_pm_exit(), and
+vfio_pci_core_register_device(), like vfio_pci_core_sriov_configure(),
+runs under device_lock, which is already taken before memory_lock.
+
+Fixes: f4162eb1e2fc ("vfio/pci: Change the PF power state to D0 before enabling VFs")
+Cc: stable@vger.kernel.org
+Signed-off-by: David Matlack <dmatlack@google.com>
+Link: https://lore.kernel.org/r/20261119000151.442543-2-dmatlack@google.com
+Signed-off-by: Alex Williamson <alex@shazbot.org>
+(cherry picked from commit 8756289031efb2aca0455a6d191eea7c8eb7ede7)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/vfio/pci/vfio_pci_core.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/vfio/pci/vfio_pci_core.c b/drivers/vfio/pci/vfio_pci_core.c
+index 2f5feb70325b8..b2a02ac113c0d 100644
+--- a/drivers/vfio/pci/vfio_pci_core.c
++++ b/drivers/vfio/pci/vfio_pci_core.c
+@@ -270,12 +270,12 @@ int vfio_pci_set_power_state(struct vfio_pci_core_device *vdev, pci_power_t stat
+ 	bool needs_restore = false, needs_save = false;
+ 	int ret;
+ 
++	/* Serialize power state changes and accesses to vdev->pm_save. */
++	lockdep_assert_held_write(&vdev->memory_lock);
++
+ 	/* Prevent changing power state for PFs with VFs enabled */
+-	if (state > PCI_D0) {
+-		lockdep_assert_held_write(&vdev->memory_lock);
+-		if (vdev->sriov_active)
+-			return -EBUSY;
+-	}
++	if (state > PCI_D0 && vdev->sriov_active)
++		return -EBUSY;
+ 
+ 	if (vdev->needs_pm_restore) {
+ 		if (pdev->current_state < PCI_D3hot && state >= PCI_D3hot) {
+@@ -606,7 +606,9 @@ void vfio_pci_core_disable(struct vfio_pci_core_device *vdev)
+ 	 * reset without restoring the original state (saved locally in
+ 	 * 'vdev->pm_save').
+ 	 */
++	down_write(&vdev->memory_lock);
+ 	vfio_pci_set_power_state(vdev, PCI_D0);
++	up_write(&vdev->memory_lock);
+ 
+ 	/* Stop the device from further DMA */
+ 	pci_clear_master(pdev);
+@@ -2185,7 +2187,9 @@ int vfio_pci_core_register_device(struct vfio_pci_core_device *vdev)
+ 	 * be able to get to D3.  Therefore first do a D0 transition
+ 	 * before enabling runtime PM.
+ 	 */
++	down_write(&vdev->memory_lock);
+ 	vfio_pci_set_power_state(vdev, PCI_D0);
++	up_write(&vdev->memory_lock);
+ 
+ 	pm_runtime_allow(dev);
+ 	if (!vdev->disable_idle_d3)
+-- 
+2.47.3
+

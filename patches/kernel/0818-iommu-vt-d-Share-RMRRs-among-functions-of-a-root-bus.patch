@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lu Baolu <baolu.lu@linux.intel.com>
+Date: Wed, 16 Dec 2026 15:55:22 +0800
+Subject: [PATCH] iommu/vt-d: Share RMRRs among functions of a root-bus PCI
+ device
+
+On an HP ProLiant MicroServer Gen8, slot 00:1f is a multi-function
+device on the root bus with only two functions, both conventional PCI
+functions without a PCIe or ACS capability:
+
+  pci 0000:00:1f.0: [8086:1c54] type 00 class 0x060100 conventional PCI endpoint
+  pci 0000:00:1f.2: [8086:1c02] type 00 class 0x010601 conventional PCI endpoint
+  pci 0000:00:1f.0: Adding to iommu group 10
+  pci 0000:00:1f.2: Adding to iommu group 10
+
+The ISA bridge (00:1f.0) and the AHCI controller (00:1f.2) are therefore
+not isolated from each other and share IOMMU group 10 and its default
+DMA domain. The firmware declares an RMRR (0xf1f7e000-0xf1f94fff) whose
+device scope lists only 00:1f.2.
+
+The default DMA domain is initialized by iommu_dma_init_domain() for
+the first device of the group, 00:1f.0, and only that device's reserved
+regions are carved out of the IOVA space. As a result, the RMRR range
+stays allocatable although it is identity mapped in the domain. AHCI
+then gets IOVAs inside the RMRR, which shows up as
+
+  DMAR: ERROR: DMA PTE for vPFN 0xf1f80 already set (to f1f80003 not 167119001)
+
+on older kernels, and as failed FPDMA commands with "Emask 0x40
+(internal error)" on newer ones, with silent data corruption under
+write load in both cases.
+
+intel_iommu_get_resv_regions() already reports RMRRs for every device
+downstream of a PCI bridge. Do the same for the functions of a
+multi-function device on the root bus that share an IOMMU group, and
+hence the default domain, so that whichever function initializes the
+domain reserves the RMRR. Compare the IOMMU groups rather than test
+ACS as pci_device_group() does, since ACS quirks may sleep and the RMRR
+scopes are walked under rcu_read_lock().
+
+This covers devices present at boot, where bus_iommu_probe() adds all
+group members before setting up the default domain. Handling
+late-joining devices dynamically attaching to an already initialized
+domain will be addressed separately in the core.
+
+Fixes: c588072bba6b ("iommu/vt-d: Convert intel iommu driver to the iommu ops")
+Cc: stable@vger.kernel.org
+Reported-by: Peter Nouza <pe3cek@gmail.com>
+Closes: https://lore.kernel.org/r/CAGvcwsDdKSZe0reeuT0eQabaSbM6+KAfwFimxiqhvKrjD2nQeg@mail.gmail.com
+Closes: https://bugzilla.kernel.org/show_bug.cgi?id=221713
+Tested-by: Peter Nouza <pe3cek@gmail.com>
+Suggested-by: Robin Murphy <robin.murphy@arm.com>
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 48ab08b6a085d1812c3408fa7773d853a52bccd0)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/iommu.c | 33 ++++++++++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/iommu/intel/iommu.c b/drivers/iommu/intel/iommu.c
+index a6eb9db819940..b74ca53c7a99c 100644
+--- a/drivers/iommu/intel/iommu.c
++++ b/drivers/iommu/intel/iommu.c
+@@ -425,6 +425,29 @@ is_downstream_to_pci_bridge(struct device *dev, struct device *bridge)
+ 	return false;
+ }
+ 
++static bool is_root_bus_func_sibling(struct device *dev, struct device *rmrr_dev)
++{
++	struct pci_dev *pdev, *rmrr_pdev;
++
++	if (!dev_is_pci(dev) || !dev_is_pci(rmrr_dev))
++		return false;
++
++	pdev = to_pci_dev(dev);
++	rmrr_pdev = to_pci_dev(rmrr_dev);
++
++	if (!pci_is_root_bus(pdev->bus) || pdev->bus != rmrr_pdev->bus ||
++	    PCI_SLOT(pdev->devfn) != PCI_SLOT(rmrr_pdev->devfn))
++		return false;
++
++	/*
++	 * Compare groups rather than test ACS, as ACS quirks may sleep under
++	 * rcu_read_lock(). At boot, all group members are probed before the
++	 * default domain is set up.
++	 */
++	return dev->iommu_group &&
++	       dev->iommu_group == READ_ONCE(rmrr_dev->iommu_group);
++}
++
+ static bool quirk_ioat_snb_local_iommu(struct pci_dev *pdev)
+ {
+ 	struct dmar_drhd_unit *drhd;
+@@ -3545,17 +3568,21 @@ static void intel_iommu_get_resv_regions(struct device *device,
+ 	for_each_rmrr_units(rmrr) {
+ 		for_each_active_dev_scope(rmrr->devices, rmrr->devices_cnt,
+ 					  i, i_dev) {
++			struct device *type_dev = device;
+ 			struct iommu_resv_region *resv;
+ 			enum iommu_resv_type type;
+ 			size_t length;
+ 
+ 			if (i_dev != device &&
+-			    !is_downstream_to_pci_bridge(device, i_dev))
+-				continue;
++			    !is_downstream_to_pci_bridge(device, i_dev)) {
++				if (!is_root_bus_func_sibling(device, i_dev))
++					continue;
++				type_dev = i_dev;
++			}
+ 
+ 			length = rmrr->end_address - rmrr->base_address + 1;
+ 
+-			type = device_rmrr_is_relaxable(device) ?
++			type = device_rmrr_is_relaxable(type_dev) ?
+ 				IOMMU_RESV_DIRECT_RELAXABLE : IOMMU_RESV_DIRECT;
+ 
+ 			resv = iommu_alloc_resv_region(rmrr->base_address,
+-- 
+2.47.3
+

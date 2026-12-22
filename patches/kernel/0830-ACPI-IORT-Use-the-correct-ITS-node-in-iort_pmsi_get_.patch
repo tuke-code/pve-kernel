@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zenghui Yu <yuzenghui@huawei.com>
+Date: Tue, 1 Dec 2026 10:10:48 +0800
+Subject: [PATCH] ACPI/IORT: Use the correct ITS node in
+ iort_pmsi_get_msi_info()
+
+The helper reads the ITS identifier from @node->node_data (the device's own
+IORT node) instead of the ITS node. The value contains random bits, so
+platform MSI setup can fail or program a wrong translate frame.
+
+Use @parent->node_data, as iort_msi_xlate() already does.
+
+Fixes: a97efa5ba594 ("irqchip/gic-v5: Add ACPI ITS probing")
+Signed-off-by: Zenghui Yu <yuzenghui@huawei.com>
+Acked-by: Lorenzo Pieralisi <lpieralisi@kernel.org>
+Cc: stable@vger.kernel.org
+Reviewed-by: Hanjun Guo <guohanjun@huawei.com>
+Signed-off-by: Will Deacon <will@kernel.org>
+(cherry picked from commit 2062fcd0acc20cc7b69de89cd90e260e6a93a612)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/acpi/arm64/iort.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/acpi/arm64/iort.c b/drivers/acpi/arm64/iort.c
+index af7a9b2fd5bc2..5ff5e019d96be 100644
+--- a/drivers/acpi/arm64/iort.c
++++ b/drivers/acpi/arm64/iort.c
+@@ -721,7 +721,7 @@ int iort_pmsi_get_msi_info(struct device *dev, u32 *dev_id, phys_addr_t *pa)
+ 	if (pa) {
+ 		int ret;
+ 
+-		its = (struct acpi_iort_its_group *)node->node_data;
++		its = (struct acpi_iort_its_group *)parent->node_data;
+ 		ret = iort_find_its_base(its->identifiers[0], pa);
+ 		if (ret)
+ 			return ret;
+-- 
+2.47.3
+

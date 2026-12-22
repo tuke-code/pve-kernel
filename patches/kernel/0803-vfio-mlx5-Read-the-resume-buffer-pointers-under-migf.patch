@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qican Ma <goonsomeway@gmail.com>
+Date: Tue, 24 Nov 2026 19:25:59 +0800
+Subject: [PATCH] vfio/mlx5: Read the resume buffer pointers under migf->lock
+
+mlx5vf_resume_write() reads migf->buf[0] and migf->buf_header[0]
+before taking migf->lock. The migration file is opened with
+stream_open(), so concurrent writes are not serialized by f_pos_lock.
+A racing writer may free and reallocate these buffers in PREP_IMAGE or
+PREP_HEADER_DATA, leaving the other writer with a freed pointer.
+
+Read the buffer pointers under migf->lock, after the
+MLX5_MIGF_STATE_ERROR check.
+
+While at it, move the f_pos check under the lock as well, as f_pos is
+protected by it. This is not a functional change, as f_pos is never
+negative and can't get close to an overflow.
+
+Found with an LLM-assisted code review tool and verified by inspection on
+v7.4-rc4 (b6a9fa34ce4). Build-tested only due to lack of mlx5 VF
+live-migration hardware.
+
+Fixes: 34e2f27143d1 ("vfio/mlx5: Introduce multiple loads")
+Cc: stable@vger.kernel.org
+Signed-off-by: Qican Ma <goonsomeway@gmail.com>
+Reviewed-by: Yishai Hadas <yishaih@nvidia.com>
+Link: https://lore.kernel.org/r/179551955962.71139.3396358892015584482@gmail.com
+Signed-off-by: Alex Williamson <alex@shazbot.org>
+(cherry picked from commit 0b75cdfe60c4db031d8a6dcdf5c7ceafcfe5fa02)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/vfio/pci/mlx5/main.c | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/vfio/pci/mlx5/main.c b/drivers/vfio/pci/mlx5/main.c
+index f3fe305245c08..851b1ff5c4afc 100644
+--- a/drivers/vfio/pci/mlx5/main.c
++++ b/drivers/vfio/pci/mlx5/main.c
+@@ -860,8 +860,8 @@ static ssize_t mlx5vf_resume_write(struct file *filp, const char __user *buf,
+ 				   size_t len, loff_t *pos)
+ {
+ 	struct mlx5_vf_migration_file *migf = filp->private_data;
+-	struct mlx5_vhca_data_buffer *vhca_buf = migf->buf[0];
+-	struct mlx5_vhca_data_buffer *vhca_buf_header = migf->buf_header[0];
++	struct mlx5_vhca_data_buffer *vhca_buf;
++	struct mlx5_vhca_data_buffer *vhca_buf_header;
+ 	loff_t requested_length;
+ 	bool has_work = false;
+ 	ssize_t done = 0;
+@@ -871,10 +871,6 @@ static ssize_t mlx5vf_resume_write(struct file *filp, const char __user *buf,
+ 		return -ESPIPE;
+ 	pos = &filp->f_pos;
+ 
+-	if (*pos < 0 ||
+-	    check_add_overflow((loff_t)len, *pos, &requested_length))
+-		return -EINVAL;
+-
+ 	mutex_lock(&migf->mvdev->state_mutex);
+ 	mutex_lock(&migf->lock);
+ 	if (migf->state == MLX5_MIGF_STATE_ERROR) {
+@@ -882,6 +878,15 @@ static ssize_t mlx5vf_resume_write(struct file *filp, const char __user *buf,
+ 		goto out_unlock;
+ 	}
+ 
++	if (*pos < 0 ||
++	    check_add_overflow((loff_t)len, *pos, &requested_length)) {
++		done = -EINVAL;
++		goto out_unlock;
++	}
++
++	vhca_buf = migf->buf[0];
++	vhca_buf_header = migf->buf_header[0];
++
+ 	while (len || has_work) {
+ 		has_work = false;
+ 		switch (migf->load_state) {
+-- 
+2.47.3
+

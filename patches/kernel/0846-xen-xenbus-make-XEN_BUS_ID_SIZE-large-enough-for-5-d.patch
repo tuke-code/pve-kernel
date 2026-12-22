@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lunfan Zhang <Lunfan.Zhang@citrix.com>
+Date: Tue, 8 Dec 2026 07:58:43 +0000
+Subject: [PATCH] xen/xenbus: make XEN_BUS_ID_SIZE large enough for 5-digit
+ domids
+
+A backend device is named <type>-<frontend domid>-<devid>, and
+backend_bus_id() returns -ENOSPC when the name does not fit in
+XEN_BUS_ID_SIZE (20 bytes including the NUL). The device is then not
+created, without any message, so no uevent is sent, the hotplug scripts
+never run and the toolstack times out waiting for the device.
+
+Extended block device numbers (xvdq and above, e.g. 268439552) take
+9 digits, and domids go up to 32751. With a 4-character backend type
+such as "vbd3", used by toolstacks that run blktap3 in user space, the
+name "vbd3-10000-268439552" needs 21 bytes. So once the domid reaches
+10000, every disk from the 17th on fails to attach. Domids are handed
+out incrementally, so a long-running host gets there.
+
+Raise the size to 32, which fits a type of up to 14 characters with any
+domid and a 10-digit devid. The macro is private to xenbus and only
+sizes on-stack buffers.
+
+Fixes: df660251eb53 ("xen: add backend driver support")
+Cc: stable@vger.kernel.org
+Signed-off-by: Lunfan Zhang <Lunfan.Zhang@citrix.com>
+Reviewed-by: Juergen Gross <jgross@suse.com>
+Signed-off-by: Juergen Gross <jgross@suse.com>
+Message-ID: <20261208-xenbus-bus-id-size-v1-1-3569ee6e0f02@citrix.com>
+(cherry picked from commit 113ddd8de96121a1f33ae6b8b090dd9fcd93e1ed)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/xen/xenbus/xenbus.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/xen/xenbus/xenbus.h b/drivers/xen/xenbus/xenbus.h
+index daba7f5e05c4e..0e016447b24cb 100644
+--- a/drivers/xen/xenbus/xenbus.h
++++ b/drivers/xen/xenbus/xenbus.h
+@@ -36,7 +36,7 @@
+ #include <linux/uio.h>
+ #include <xen/xenbus.h>
+ 
+-#define XEN_BUS_ID_SIZE			20
++#define XEN_BUS_ID_SIZE			32
+ 
+ struct xen_bus_type {
+ 	char *root;
+-- 
+2.47.3
+

@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Praneeth Balasubramanian <praneethb2002@gmail.com>
+Date: Fri, 4 Dec 2026 10:51:43 -0800
+Subject: [PATCH] xen-pciback: Hold the device lock when initializing seized
+ devices late
+
+pcistub_init_device() resets the device through
+pcistub_reset_device_state(), which calls __pci_reset_function_locked().
+That function requires the device lock, and since commit f06e0ad226fd
+("PCI: Use device_lock_assert() to verify device lock is held") it
+asserts it.
+
+When the driver is probed for a device after initialization, as for a
+device bound through sysfs, pcistub_seize() runs pcistub_init_device()
+from ->probe(), so the driver core holds the lock. Devices that are
+seized while the driver registers, such as those listed in
+xen-pciback.hide=, are initialized later by pcistub_init_devices_late(),
+which does not take the lock. A dom0 kernel with lockdep warns once for
+each such device at boot, and the reset is not serialized against other
+users of the device lock.
+
+Take the device lock around pcistub_init_device() in
+pcistub_init_devices_late(), so it runs in the same context as on the
+probe path.
+
+The missing lock was found by a static check that turns the locking rule
+in a function's comment into a Clang context-analysis requirement on its
+callers. Compile tested only.
+
+Fixes: cd9db80e5257 ("xen/pciback: Support pci_reset_function, aka FLR or D3 support.")
+Cc: stable@vger.kernel.org
+Signed-off-by: Praneeth Balasubramanian <praneethb2002@gmail.com>
+Acked-by: Juergen Gross <jgross@suse.com>
+Signed-off-by: Juergen Gross <jgross@suse.com>
+Message-ID: <20261204185143.1688493-1-praneethb2002@gmail.com>
+(cherry picked from commit fb47dbc9c8bd2270029adfbb9eded59712552324)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/xen/xen-pciback/pci_stub.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/xen/xen-pciback/pci_stub.c b/drivers/xen/xen-pciback/pci_stub.c
+index d1a335233aab0..9eba7a9823006 100644
+--- a/drivers/xen/xen-pciback/pci_stub.c
++++ b/drivers/xen/xen-pciback/pci_stub.c
+@@ -508,7 +508,9 @@ static int __init pcistub_init_devices_late(void)
+ 
+ 		spin_unlock_irqrestore(&pcistub_devices_lock, flags);
+ 
++		device_lock(&psdev->dev->dev);
+ 		err = pcistub_init_device(psdev);
++		device_unlock(&psdev->dev->dev);
+ 		if (err) {
+ 			dev_err(&psdev->dev->dev,
+ 				"error %d initializing device\n", err);
+-- 
+2.47.3
+

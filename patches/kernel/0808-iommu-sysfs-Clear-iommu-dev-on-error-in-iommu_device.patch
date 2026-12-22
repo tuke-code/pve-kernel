@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elkin Cruz <elkin@google.com>
+Date: Wed, 25 Nov 2026 22:24:55 +0000
+Subject: [PATCH] iommu/sysfs: Clear iommu->dev on error in
+ iommu_device_sysfs_add()
+
+In iommu_device_sysfs_add(), if device_add() or setting the kobject name
+fails, put_device(iommu->dev) is called to release the allocated device.
+However, iommu->dev is not cleared to NULL, leaving a dangling pointer.
+Callers that inspect iommu->dev during error unwinding (such as
+free_sysfs() in amd/init.c) can invoke iommu_device_sysfs_remove() on
+the deallocated device pointer, causing a use-after-free and potential
+double-free.
+
+Set iommu->dev to NULL in the error path of iommu_device_sysfs_add(),
+and guard iommu_device_sysfs_remove() against NULL pointers.
+
+Fixes: 2926a2aa5c14 ("iommu: Fix wrong freeing of iommu_device->dev")
+Cc: stable@vger.kernel.org
+Signed-off-by: Elkin Cruz <elkin@google.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 9257fd6fc2d0b78050a8aaad63f8cab1cfeb325b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/iommu-sysfs.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/iommu/iommu-sysfs.c b/drivers/iommu/iommu-sysfs.c
+index 937d1c749843f..3b9e5578978e2 100644
+--- a/drivers/iommu/iommu-sysfs.c
++++ b/drivers/iommu/iommu-sysfs.c
+@@ -85,12 +85,16 @@ int iommu_device_sysfs_add(struct iommu_device *iommu,
+ 
+ error:
+ 	put_device(iommu->dev);
++	iommu->dev = NULL;
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(iommu_device_sysfs_add);
+ 
+ void iommu_device_sysfs_remove(struct iommu_device *iommu)
+ {
++	if (!iommu->dev)
++		return;
++
+ 	dev_set_drvdata(iommu->dev, NULL);
+ 	device_unregister(iommu->dev);
+ 	iommu->dev = NULL;
+-- 
+2.47.3
+

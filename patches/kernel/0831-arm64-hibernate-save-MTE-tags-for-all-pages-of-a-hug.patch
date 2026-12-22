@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nilay Vaish <nilayvaish@google.com>
+Date: Thu, 10 Dec 2026 16:21:50 -0800
+Subject: [PATCH] arm64: hibernate: save MTE tags for all pages of a hugetlb
+ folio
+
+hugetlb keeps its MTE state in the folio flags only:
+folio_set_hugetlb_mte_tagged() sets PG_mte_tagged on the head page and
+leaves the tail pages alone. swsusp_mte_save_tags() nevertheless lets
+every page of a tagged hugetlb folio fall through to page_mte_tagged(),
+which tests the per-page flag. That is false for every tail page, so
+only the tags of the head page are saved and the tags of the rest of the
+folio are lost across hibernation. page_mte_tagged() also warns when it
+is called on a hugetlb page.
+
+Decide on folio_test_hugetlb_mte_tagged() alone for hugetlb folios, and
+use page_mte_tagged() only for other pages.
+
+Tested with QEMU (virt,mte=on) by hibernating to disk and resuming with
+a tagged 2 MiB hugetlb page mapped: before the change the warning fires
+and 511 of the 512 pages come back without their tags; after it all 512
+keep their tags and there is no warning.
+
+Fixes: 25c17c4b55de ("hugetlb: arm64: add mte support")
+Cc: stable@vger.kernel.org
+Signed-off-by: Nilay Vaish <nilayvaish@google.com>
+Signed-off-by: Will Deacon <will@kernel.org>
+(cherry picked from commit f7f07e6f99993b9e63d3a042b5fcc0f3f355fc3c)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ arch/arm64/kernel/hibernate.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/kernel/hibernate.c b/arch/arm64/kernel/hibernate.c
+index 424291c547f02..134aed8ae6fc2 100644
+--- a/arch/arm64/kernel/hibernate.c
++++ b/arch/arm64/kernel/hibernate.c
+@@ -272,12 +272,12 @@ static int swsusp_mte_save_tags(void)
+ 				continue;
+ 			folio = page_folio(page);
+ 
+-			if (folio_test_hugetlb(folio) &&
+-			    !folio_test_hugetlb_mte_tagged(folio))
+-				continue;
+-
+-			if (!page_mte_tagged(page))
++			if (folio_test_hugetlb(folio)) {
++				if (!folio_test_hugetlb_mte_tagged(folio))
++					continue;
++			} else if (!page_mte_tagged(page)) {
+ 				continue;
++			}
+ 
+ 			ret = save_tags(page, pfn);
+ 			if (ret) {
+-- 
+2.47.3
+

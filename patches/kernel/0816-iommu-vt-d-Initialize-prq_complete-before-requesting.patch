@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elkin Cruz <elkin@google.com>
+Date: Mon, 7 Dec 2026 14:34:18 +0800
+Subject: [PATCH] iommu/vt-d: Initialize prq_complete before requesting PRQ IRQ
+
+In intel_iommu_enable_prq(), request_threaded_irq() is called before
+init_completion(&iommu->prq_complete). The interrupt thread
+prq_event_thread() invokes complete(&iommu->prq_complete) upon receiving
+events. If an interrupt fires immediately upon registration or after
+enabling PRQ in DMAR_PQA_REG, the thread can access an uninitialized
+completion structure.
+
+Move init_completion(&iommu->prq_complete) before requesting the IRQ.
+
+Fixes: 66ac4db36f4c ("iommu/vt-d: Add page request draining support")
+Cc: stable@vger.kernel.org
+Signed-off-by: Elkin Cruz <elkin@google.com>
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 6bb2b674f992a7ad917a098e776b16e176cf344f)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/prq.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/iommu/intel/prq.c b/drivers/iommu/intel/prq.c
+index ff63c228e6e19..d0d0f35bca25f 100644
+--- a/drivers/iommu/intel/prq.c
++++ b/drivers/iommu/intel/prq.c
+@@ -318,6 +318,8 @@ int intel_iommu_enable_prq(struct intel_iommu *iommu)
+ 
+ 	snprintf(iommu->prq_name, sizeof(iommu->prq_name), "dmar%d-prq", iommu->seq_id);
+ 
++	init_completion(&iommu->prq_complete);
++
+ 	ret = request_threaded_irq(irq, NULL, prq_event_thread, IRQF_ONESHOT,
+ 				   iommu->prq_name, iommu);
+ 	if (ret) {
+@@ -329,8 +331,6 @@ int intel_iommu_enable_prq(struct intel_iommu *iommu)
+ 	dmar_writeq(iommu->reg + DMAR_PQT_REG, 0ULL);
+ 	dmar_writeq(iommu->reg + DMAR_PQA_REG, virt_to_phys(iommu->prq) | PRQ_ORDER);
+ 
+-	init_completion(&iommu->prq_complete);
+-
+ 	return 0;
+ 
+ free_iopfq:
+-- 
+2.47.3
+

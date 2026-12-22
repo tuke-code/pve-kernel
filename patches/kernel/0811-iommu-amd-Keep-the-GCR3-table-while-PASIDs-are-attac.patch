@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vasant Hegde <vasant.hegde@amd.com>
+Date: Fri, 4 Dec 2026 09:56:28 +0000
+Subject: [PATCH] iommu/amd: Keep the GCR3 table while PASIDs are attached
+
+pci_dev_reset_iommu_prepare() attaches the blocked domain before clearing
+the device's PASIDs. detach_device() frees the GCR3 table during that
+transition, so a later amd_iommu_clear_gcr3() dereferences a NULL root.
+
+Do not free the GCR3 table while it still has attached PASIDs. The RID
+GCR3[0] entry is still cleared before detach, and setup_gcr3_table()
+reuses the retained table on re-attach. Free it from
+amd_iommu_release_device() instead, after the blocked-domain attach has
+cleared the DTE.
+
+Fixes: c9e8701132e6 ("iommu/amd: Setup GCR3 table in advance if domain is SVA capable")
+Cc: stable@vger.kernel.org
+Reported-by: Santosh Shukla <santosh.shukla@amd.com>
+Signed-off-by: Vasant Hegde <vasant.hegde@amd.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit f129cebc30501e71a60a25e6b1f8f50599df646b)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/amd/iommu.c | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/iommu/amd/iommu.c b/drivers/iommu/amd/iommu.c
+index 3a9ad05329d25..3a51c51cf94f5 100644
+--- a/drivers/iommu/amd/iommu.c
++++ b/drivers/iommu/amd/iommu.c
+@@ -2007,12 +2007,12 @@ static int setup_gcr3_table(struct gcr3_tbl_info *gcr3_info,
+ 	int nid = iommu ? dev_to_node(&iommu->dev->dev) : NUMA_NO_NODE;
+ 	int domid;
+ 
++	if (gcr3_info->gcr3_tbl)
++		return 0;
++
+ 	if (levels > amd_iommu_max_glx_val)
+ 		return -EINVAL;
+ 
+-	if (gcr3_info->gcr3_tbl)
+-		return -EBUSY;
+-
+ 	/* Allocate per device domain ID */
+ 	domid = amd_iommu_pdom_id_alloc();
+ 	if (domid <= 0)
+@@ -2302,7 +2302,7 @@ static void destroy_gcr3_table(struct iommu_dev_data *dev_data,
+ 	if (pdom_is_v2_pgtbl_mode(pdom))
+ 		update_gcr3(dev_data, 0, 0, false);
+ 
+-	if (gcr3_info->gcr3_tbl == NULL)
++	if (gcr3_info->gcr3_tbl == NULL || gcr3_info->pasid_cnt)
+ 		return;
+ 
+ 	free_gcr3_table(gcr3_info);
+@@ -2549,6 +2549,21 @@ static struct iommu_device *amd_iommu_probe_device(struct device *dev)
+ 	return iommu_dev;
+ }
+ 
++static void amd_iommu_release_device(struct device *dev)
++{
++	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
++
++	/*
++	 * A device that requires direct mappings is released to the identity
++	 * domain, whose DTE can still point at the GCR3 table. Keep the table
++	 * in that case; a later probe reuses it.
++	 */
++	if (dev_data->domain)
++		return;
++
++	destroy_gcr3_table(dev_data, NULL);
++}
++
+ static struct iommu_group *amd_iommu_device_group(struct device *dev)
+ {
+ 	if (dev_is_pci(dev))
+@@ -3192,6 +3207,7 @@ const struct iommu_ops amd_iommu_ops = {
+ 	.domain_alloc_paging_flags = amd_iommu_domain_alloc_paging_flags,
+ 	.domain_alloc_sva = amd_iommu_domain_alloc_sva,
+ 	.probe_device = amd_iommu_probe_device,
++	.release_device = amd_iommu_release_device,
+ 	.device_group = amd_iommu_device_group,
+ 	.get_resv_regions = amd_iommu_get_resv_regions,
+ 	.is_attach_deferred = amd_iommu_is_attach_deferred,
+-- 
+2.47.3
+

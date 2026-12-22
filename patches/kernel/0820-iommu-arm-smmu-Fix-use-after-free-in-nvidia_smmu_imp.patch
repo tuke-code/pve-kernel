@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elkin Cruz <elkin@google.com>
+Date: Wed, 25 Nov 2026 22:24:33 +0000
+Subject: [PATCH] iommu/arm-smmu: Fix use-after-free in nvidia_smmu_impl_init()
+
+In nvidia_smmu_impl_init(), smmu is reallocated with devm_krealloc() to
+embed it within struct nvidia_smmu. When devm_krealloc() moves the
+allocation, the old smmu pointer is freed, leaving the assignment to
+nvidia_smmu->bases[0] dereferencing the invalid pointer.
+
+Read base from nvidia_smmu->smmu.base instead of the stale smmu pointer.
+
+Fixes: af9da91493e5 ("iommu/arm-smmu: Use new devm_krealloc()")
+Cc: stable@vger.kernel.org
+Signed-off-by: Elkin Cruz <elkin@google.com>
+Reviewed-by: Mikko Perttunen <mperttunen@nvidia.com>
+Signed-off-by: Will Deacon <will@kernel.org>
+(cherry picked from commit ec3b07fdc601a5c5b0cf8bfe6fc1b6ae668a63bd)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/arm/arm-smmu/arm-smmu-nvidia.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-nvidia.c b/drivers/iommu/arm/arm-smmu/arm-smmu-nvidia.c
+index 2fce4f6d4e1b2..a3884966dc29e 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-nvidia.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-nvidia.c
+@@ -319,7 +319,7 @@ struct arm_smmu_device *nvidia_smmu_impl_init(struct arm_smmu_device *smmu)
+ 		return ERR_CAST(nvidia_smmu->mc);
+ 
+ 	/* Instance 0 is ioremapped by arm-smmu.c. */
+-	nvidia_smmu->bases[0] = smmu->base;
++	nvidia_smmu->bases[0] = nvidia_smmu->smmu.base;
+ 	nvidia_smmu->num_instances++;
+ 
+ 	for (i = 1; i < MAX_SMMU_INSTANCES; i++) {
+-- 
+2.47.3
+

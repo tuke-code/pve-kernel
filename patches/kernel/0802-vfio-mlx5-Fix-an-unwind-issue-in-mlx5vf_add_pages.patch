@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hungyu Lin <dennylin0707@gmail.com>
+Date: Mon, 16 Nov 2026 03:01:30 +0000
+Subject: [PATCH] vfio/mlx5: Fix an unwind issue in mlx5vf_add_pages()
+
+mlx5vf_add_pages() gets a pointer to the page list of its caller. If
+alloc_pages_bulk() fails after some of the pages were allocated, the
+unwind flow frees them with
+
+	__free_page(*page_list[i]);
+
+The index is applied to page_list before it is dereferenced, so only
+the first page is freed. For the other pages the code reads the memory
+that follows the page list pointer of the caller and dereferences it.
+In both callers this is a dma_iova_state that is still zeroed, which
+ends in a NULL pointer dereference, and the pages are leaked.
+
+The pages are allocated with GFP_KERNEL_ACCOUNT, so the allocation can
+fail, for example when the memory cgroup of the task is out of memory.
+
+Dereference page_list before indexing it.
+
+Fixes: 089803c40193 ("vfio/mlx5: Enable the DMA link API")
+Cc: stable@vger.kernel.org
+Signed-off-by: Hungyu Lin <dennylin0707@gmail.com>
+Reviewed-by: Yishai Hadas <yishaih@nvidia.com>
+Link: https://lore.kernel.org/r/20261116030131.15346-1-dennylin0707@gmail.com
+Signed-off-by: Alex Williamson <alex@shazbot.org>
+(cherry picked from commit f8ffcc01c29e525dbf89bff8b4120466a08f5ce6)
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/vfio/pci/mlx5/cmd.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/vfio/pci/mlx5/cmd.c b/drivers/vfio/pci/mlx5/cmd.c
+index 1bb68fe7c4017..879942a3d7d51 100644
+--- a/drivers/vfio/pci/mlx5/cmd.c
++++ b/drivers/vfio/pci/mlx5/cmd.c
+@@ -511,7 +511,7 @@ static int mlx5vf_add_pages(struct page ***page_list, unsigned int npages)
+ 
+ err:
+ 	for (i = 0; i < done; i++)
+-		__free_page(*page_list[i]);
++		__free_page((*page_list)[i]);
+ 
+ 	kvfree(*page_list);
+ 	*page_list = NULL;
+-- 
+2.47.3
+

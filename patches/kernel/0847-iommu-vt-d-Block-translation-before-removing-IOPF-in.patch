@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lu Baolu <baolu.lu@linux.intel.com>
+Date: Mon, 7 Dec 2026 14:34:17 +0800
+Subject: [PATCH] iommu/vt-d: Block translation before removing IOPF in
+ blocking attach
+
+blocking_domain_attach_dev() drops the old domain's IOPF reference before
+it calls device_block_translation(). When that is the last reference,
+intel_iommu_disable_iopf() calls iopf_queue_remove_device() while the RID
+still translates through the old domain and its page requests are still
+being reported. This is wrong in two ways:
+
+ - iopf_queue_remove_device() requires that no iommu_report_device_fault()
+   is still running for the device. A report can have linked its group
+   into the pending list without having called the iopf_handler yet;
+   iopf_queue_remove_device() then responds to and frees that group, and
+   the reporter hands the freed group to the handler.
+
+ - With iopf_refcount already zero, the drain in
+   device_block_translation() -> intel_pasid_tear_down_entry() ->
+   intel_iommu_drain_pasid_prq() returns early, so the PRQ for the RID is
+   never drained on this path at all.
+
+The removal was placed first by commit 17fce9d2336d ("iommu/vt-d: Put
+iopf enablement in domain attach path") because the old domain was then
+taken from info->domain, which device_block_translation() clears.
+Commit 91b55eb171cb ("iommu/vt-d: Use old domain parameter when attaching
+the blocking domain") switched to the @old parameter, so the order can now
+be swapped. Backports need that commit as well.
+
+Fixes: 17fce9d2336d ("iommu/vt-d: Put iopf enablement in domain attach path")
+Cc: stable@vger.kernel.org
+Signed-off-by: Lu Baolu <baolu.lu@linux.intel.com>
+Signed-off-by: Joerg Roedel <joerg.roedel@amd.com>
+(cherry picked from commit 9a3557a95891fad6ac88fd3ab82d0334a31cb5b4)
+[TL: save info->domain before device_block_translation() clears it on
+ 7.0]
+Signed-off-by: Thomas Lamprecht <t.lamprecht@proxmox.com>
+---
+ drivers/iommu/intel/iommu.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/intel/iommu.c b/drivers/iommu/intel/iommu.c
+index a789a2b59f0d6..fbae3d12fc73d 100644
+--- a/drivers/iommu/intel/iommu.c
++++ b/drivers/iommu/intel/iommu.c
+@@ -2939,9 +2939,10 @@ static int blocking_domain_attach_dev(struct iommu_domain *domain,
+ 				      struct iommu_domain *old)
+ {
+ 	struct device_domain_info *info = dev_iommu_priv_get(dev);
++	struct iommu_domain *prev = info->domain ? &info->domain->domain : NULL;
+ 
+-	iopf_for_domain_remove(info->domain ? &info->domain->domain : NULL, dev);
+ 	device_block_translation(dev);
++	iopf_for_domain_remove(prev, dev);
+ 	return 0;
+ }
+ 
+-- 
+2.47.3
+
