@@ -1,3 +1,126 @@
+proxmox-kernel-7.0 (7.0.14-37) trixie; urgency=medium
+
+  * update sources to Ubuntu-7.0.0-60.60, fixing the arm64 MediaTek DRM build
+    failure from Ubuntu-7.0.0-58.58, the unresolved coresight-etm4x merge
+    conflict from Ubuntu-7.0.0-59.59, and the AppArmor AF_UNSPEC socket
+    disconnect denial affecting IPv6 UDP probe disconnects (for example in
+    glibc getaddrinfo()).
+
+  * virtualization, KVM, VFIO, IOMMU, virtio, arm64, nospec: fix KVM x86
+    shadow paging metadata allocation races under slots_lock, reload the MMU
+    on every pre-fault iteration, and fix seven local APIC and hypervisor
+    timer bugs; fix arm64 KVM stage-2 page-table teardown leaks,
+    split_page_cache double-frees during concurrent MMU notifier release and
+    unregister, folded-PMD THP block mappings, nested virtualization
+    MMIO/VNCR/AT emulation (including shadow MMU VMID updates), vgic-v3,
+    AArch32 CLIDR, arm64 fixmap break-before-make, KPTI/FDT/EFI zboot/SDEI
+    barriers, clear_user padding, and ACPI IORT ITS selection; harden x86 and
+    generic nospec helpers against speculative zeroes and compiler mask
+    folding; fix VFIO PCI/container/virtio/mlx5 locking, IOMMU group/PASID
+    attach-handle detach ordering, AMD IOMMU, Intel VT-d, NVIDIA arm-smmu, and
+    iommufd bugs; fix virtio_net AF_XDP and stats-reply bounds/zeroing,
+    virtio_balloon free-page reporting descriptor chains on 64 KiB arm64
+    guests, virtiofs, virtio_crypto, Hyper-V hv_netvsc XDP, DRM commit-tail
+    vblank timeout warnings, and KVP pool record zeroing, AMD CCP/PSP/SEV/SNP,
+    x86 EFI unaccepted memory, and Xen bugs.
+
+  * security, crypto, io_uring, memory management, procfs, core: validate
+    user-controlled cq.head in io_uring to prevent an unkillable 100% CPU loop
+    in io_cqring_wait(), and fix four io_uring CQE_MIXED/CQE32 completion bugs
+    alongside io_uring waitid and futex cache bugs; pin files during eventpoll
+    reverse-path checks to close a SLAB_TYPESAFE_BY_RCU use-after-free,
+    restrict pidfd_getfd() to the caller's PID namespace, let LSMs deny UID 0
+    CAP_SETFCAP snapshots in user namespaces, use TASK_IDLE in landlock TSYNC
+    task work, recheck backing files on remap_file_pages() in SELinux
+    (CVE-2026-146280, CVE-2026-146276), mark backing_file_alloc/free LSM hooks
+    untrusted in BPF LSM (CVE-2026-157563), fix PE signature integer
+    underflow, PKCS#7 blacklist/trust checks, FIPS HMAC key length checks,
+    crypto scomp/af_alg/pcrypt/geniv/QAT, KEYS, SafeSetID, watch_queue,
+    bootconfig trailing-data handling, and listns() bugs; fix procfs
+    non-directory traversal use-after-free, early /proc readdir termination,
+    concurrent vmcore_cleanup(), and faultable sysctl user copies without
+    holding table references; and fix memcg exiting OOM victim tracking,
+    vfork() child OOM selection, HMM, swapfile, execmem, vmalloc drain
+    workqueues, chained workqueue draining, RCU NOCB lazy timers, dma-fence
+    ordering, ACPI/EFI/powercap/pmdomain (CVE-2026-146292, CVE-2026-146293),
+    and TEE shared-memory bugs (CVE-2026-157412 through CVE-2026-157415).
+
+  * scheduler, sched_ext, tracing, perf: snapshot sched_ext bstr format
+    strings into bounded kernel buffers to prevent out-of-bounds reads and
+    avoid routing tasks to sched_ext before __scx_enabled is patched; fix
+    core-scheduling idle/DL-server bugs, cpuset housekeeping domain
+    publishing, schedutil NOHZ busy-CPU hold, PSI trigger length handling, and
+    nine SCHED_DEADLINE bugs; and synchronize and disable fsnotify_work before
+    removing trace instances to prevent use-after-free alongside tracing
+    filter/ring-buffer fixes, Intel uncore teardown use-after-free, and nine
+    perf core fixes.
+
+  * networking, BPF, netfilter, TUN/TAP, TCP, MPTCP, TLS, SCTP, XSK, NIC and
+    RDMA drivers: limit folio reference counts when rearranging skb fragments
+    to prevent refcount overflow on large pagecache folios, clear the tun/tap
+    socket file pointer under sk_callback_lock for pre-7.1 netfilter readers,
+    and disable br_netfilter inside user namespaces to block bridge-port
+    RCU-escape crashes (host init_net bridges and nftables/ebtables bridge
+    hooks are unaffected); fix sixteen BPF sockmap and core BPF bugs including
+    cork unwritten-memory disclosure, scatterlist end-mark clearing,
+    dropped-byte accounting, sticky verdicts, and verifier narrow-read
+    modeling; account AF_PACKET allocations to memcg, stop exposing netdev
+    base addresses to userspace, validate generic_xdp_tx() skbs, wait for RCU
+    before rehashing team ports, fix UDP SO_REUSEPORT inuse scans
+    (CVE-2026-146253), eight net/sched taprio/cls_api/cls_cgroup/act_police
+    and qfq bugs, ten TCP RTT/RTO/post-FIN/OFO/TSval bugs, eighteen MPTCP bugs
+    including EOF after DATA_FIN, backlog double-charging (CVE-2026-146286),
+    and orphan counting (CVE-2026-146288), three net/tls offload bugs, six
+    SCTP bugs including migration use-after-free, IPv4/IPv6/ipmr/SRv6/RPL and
+    IOAM6 bugs, disallow ARPHRD_MCTP via TUNSETLINK and 802.15.4/6LoWPAN
+    bonding, and fix AF_XDP, TIPC, IPVS, AF_UNIX, DCB, AMT, GTP, and pktgen
+    bugs; fix Intel idpf PTP auxiliary worker use-after-free and removal Tx
+    timestamp races, Mellanox mlx5e channel stalls across CPU/NAPI moves,
+    IPsec SA teardown/races/counters, mlx5/mlx4/mlxsw, Broadcom
+    bnxt_en/bnx2/bnx2x, Intel ice/idpf/igb/igbvf, ENA, ionic, gve, sfc,
+    atlantic, mana, cxgb, PTP, and Thunderbolt networking bugs; and fix
+    RDMA/srpt uninitialized read buffer disclosure, RDMA/rxe WQE double-fetch
+    copies, RDMA/iwcm/iwpm, RDMA/bnxt_re FRMR bounds (CVE-2026-157601),
+    RDMA/irdma rereg_mr (CVE-2026-157596), RDMA/mlx5 DEVX UMEM truncation, and
+    uverbs/srp/siw/ipoib/mlx4/mthca/qedr/usnic/cm/nldev bugs.
+
+  * storage, NVMe, SCSI, ATA, ext4, btrfs, SMB, VFS: fix an md/raid5
+    use-after-free on I/O across the reshape position, compare all six ISID
+    bytes and zero control read scatterlists in LIO SCSI target, NUL-terminate
+    SCSI host proc writes, guard RPMB frame requests (CVE-2026-157431), harden
+    esas2r ioctls, and fix NVMe PCI/TCP/FC/multipath/target, ublk, libfc,
+    ALUA, nine libata/libahci, NVDIMM, and CXL bugs; take filesystem freeze
+    protection before writes, truncates, or unmaps in nvmet file backends,
+    zloop, LIO target fileio, loop, coredump, overlayfs, BPF xattr kfuncs,
+    nfsd, and cachefiles, and fix superblock emergency-remount s_umount
+    deadlocks, quota thaw waits, fserror ordering, and read-only emergency
+    remounts; and fix 34 ext4 and jbd2 bugs, four btrfs bugs, four ksmbd bugs,
+    four SMB Direct fixes (send-credit return on wait failure CVE-2026-146268,
+    MR IOVA DMA-address hiding CVE-2026-146263, separate MR registration and
+    invalidation CQEs CVE-2026-146266, and concurrent teardown warnings), and
+    seven SMB client and netfs bugs including read-only file creation -EACCES,
+    signed unbuffered write copying, and byte-range lock owner checks.
+
+  * GPU, USB, HID, GPIO, thermal, hwmon, PCI, TPM, EDAC: fix AMD amdkfd event
+    destruction use-after-free races, retry-fault byte addresses, and
+    amdgpu/amdkfd error-path, SVM, userptr, GART, and display MST DSC
+    time-slot bugs; fix Intel xe userptr unwind, interruptible suballocator
+    waits, VF preempt-fence, OA, IRQ, late-bind firmware fan-count parsing,
+    and non-4K page-size bugs, Intel i915 GEM folio mapped-page counting
+    (CVE-2026-146248), GuC/RC6 wakeref, YUV420 scaler width pruning, and shmem
+    sg bugs, DMT 1920x1080@60Hz EDID sync polarity, and nouveau, vmwgfx, DRM
+    scheduler, TTM, and async-flip colorop bugs; and fix hidraw disconnect
+    use-after-free and double free, Thunderbolt/USB4 bugs (CVE-2026-156722,
+    CVE-2026-156723), thermal sysfs tzp locking use-after-free and Intel/core
+    thermal bugs, xHCI PCI handoff, USB HCD autoresume, nine gpiolib/cdev bugs
+    (including CVE-2026-157404), power_supply supplier-name use-after-free,
+    it87 and emc2305 hwmon bugs, mlxbf and pca954x I2C bugs, PCI/proc
+    config-space truncation, tpm_tis locality settle delays on affected
+    Nuvoton TPMs, Intel ie31200 and i10nm EDAC bugs, and arm64 AMD Versal NET
+    EDAC probe/remove bugs (CVE-2026-146364, CVE-2026-146365).
+
+ -- Proxmox Support Team <support@proxmox.com>  Wed, 23 Dec 2026 23:55:29 +0100
+
 proxmox-kernel-7.0 (7.0.14-36) trixie; urgency=medium
 
   * update sources to Ubuntu-7.0.0-58.58, incorporating the upstream stable
